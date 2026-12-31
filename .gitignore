@@ -15,3 +15,12 @@ node_modules/
 src-tauri/target/
 src-tauri/gen/
 release-artifacts/
+midturn/
+.env
+.env.*
+*.keystore
+*.jks
+*.p12
+*.key
+*.pem
+*.tmp

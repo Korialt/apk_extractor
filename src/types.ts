@@ -3,35 +3,41 @@ export type Theme = "light" | "dark";
 
 export interface Device {
   serial: string;
+  status: string;
 }
 
-export interface AppEntry {
+export interface InstalledApp {
   packageName: string;
   baseApkPath: string;
+  versionCode: string | null;
+}
+
+export interface Presentation {
   label: string | null;
   iconDataUrl: string | null;
 }
 
-export interface ScanStarted {
-  deviceSerial: string;
-  total: number;
+export interface AppEntry extends InstalledApp, Presentation {
+  state: "pending" | "ready" | "failed";
 }
 
-export interface ScanItem {
-  index: number;
-  total: number;
-  app: AppEntry;
+export interface Catalog {
+  serial: string;
+  userId: number;
+  apps: InstalledApp[];
+  hasVersions: boolean;
+  hasAapt: boolean;
 }
 
-export interface ScanSummary {
-  total: number;
-  iconCount: number;
+export interface CacheBatch {
+  count: number;
+  hits: (Presentation & { packageName: string })[];
+  warnings: string[];
 }
 
-export interface ExportStarted {
-  deviceSerial: string;
-  packageName: string;
-  bundleFormat: string;
+export interface Details extends Presentation {
+  transferred: number;
+  warning: string | null;
 }
 
 export interface ExportResult {

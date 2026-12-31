@@ -1,0 +1,466 @@
+use crate::{
+    command::Task,
+    device::Catalog,
+    presentation::{aapt_info, AaptInfo},
+    remote::file_size,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    fs::{self, File},
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportResult {
+    output_file: String,
+    package_dir: String,
+    pulled_files: Vec<String>,
+    remote_paths: Vec<String>,
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PackageInfo {
+    package_name: String,
+    version_code: Option<String>,
+    version_name: Option<String>,
+    min_sdk_version: Option<String>,
+    target_sdk_version: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BundleFormat {
+    Apks,
+    Xapk,
+}
+
+impl BundleFormat {
+    fn extension(&self) -> &'static str {
+        match self {
+            BundleFormat::Apks => "apks",
+            BundleFormat::Xapk => "xapk",
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            BundleFormat::Apks => "APKS",
+            BundleFormat::Xapk => "XAPK",
+        }
+    }
+}
+
+fn reserve_dir(root: &Path, package: &str, timestamp: u64) -> Result<PathBuf, String> {
+    fs::create_dir_all(root).map_err(|e| format!("创建输出目录失败：{e}"))?;
+    for index in 0..1000 {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!("-{index}")
+        };
+        let path = root.join(format!("{package}_{timestamp}{suffix}"));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建导出目录失败：{e}")),
+        }
+    }
+    Err("无法分配新的导出目录".into())
+}
+
+fn verify_apk(path: &Path, expected: u64) -> Result<(), String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    if file.metadata().map_err(|e| e.to_string())?.len() != expected {
+        return Err("APK 传输长度不符，请重新提取。".into());
+    }
+    let mut zip =
+        ZipArchive::new(BufReader::new(file)).map_err(|e| format!("APK 文件不完整：{e}"))?;
+    let manifest = zip
+        .by_name("AndroidManifest.xml")
+        .map_err(|e| format!("APK 缺少清单：{e}"))?;
+    let size = manifest.size();
+    if size == 0 || size > 8 * 1024 * 1024 {
+        return Err("APK 清单大小无效".into());
+    }
+    let bytes =
+        io::copy(&mut manifest.take(size + 1), &mut io::sink()).map_err(|e| e.to_string())?;
+    if bytes != size {
+        return Err("APK 清单不完整".into());
+    }
+    Ok(())
+}
+
+fn publish(part: &Path, output: &Path) -> Result<(), String> {
+    if output.try_exists().map_err(|e| e.to_string())? {
+        return Err(format!("目标已经存在：{}", output.display()));
+    }
+    fs::rename(part, output).map_err(|e| format!("完成导出文件失败：{e}"))
+}
+
+pub fn export(
+    catalog: &Catalog,
+    package: &str,
+    output: &str,
+    format: BundleFormat,
+    tool: Option<&Path>,
+    progress: impl Fn(String) -> Result<(), String>,
+) -> Result<ExportResult, String> {
+    if output.trim().is_empty() {
+        return Err("请选择输出目录。".into());
+    }
+    let remote_paths = catalog.paths(&Task::new(15), package)?;
+    let single = remote_paths.len() == 1;
+    let root = std::path::absolute(output).map_err(|e| format!("输出路径无效：{e}"))?;
+    let dir = reserve_dir(&root, package, unix_timestamp_seconds()?)?;
+    let apk_dir = if single { dir.clone() } else { dir.join("apk") };
+    if !single {
+        fs::create_dir(&apk_dir).map_err(|e| format!("创建 APK 目录失败：{e}"))?;
+    }
+    let mut files = Vec::new();
+    for (index, remote) in remote_paths.iter().enumerate() {
+        let name = if single {
+            format!("{package}.apk")
+        } else {
+            file_name_from_path(Path::new(remote))?
+        };
+        let dest = apk_dir.join(&name);
+        let part = apk_dir.join(format!("{name}.part"));
+        let size = file_size(&Task::new(10), &catalog.serial, remote)?;
+        progress(format!(
+            "正在提取 {}/{} · {name}（{:.1} MiB）",
+            index + 1,
+            remote_paths.len(),
+            size as f64 / 1048576.0
+        ))?;
+        Task::new(1800).adb(
+            &catalog.serial,
+            &["pull", remote, part.to_str().ok_or("输出路径编码无效")?],
+        )?;
+        verify_apk(&part, size)?;
+        publish(&part, &dest)?;
+        files.push(dest);
+    }
+    let mut note = None;
+    let result = if single {
+        note = Some("单 APK 应用已直接导出。".into());
+        files[0].clone()
+    } else {
+        let dest = dir.join(format!("{package}.{}", format.extension()));
+        let part = dir.join(format!("{package}.{}.part", format.extension()));
+        progress(format!("正在生成 {} 文件…", format.label()))?;
+        match format {
+            BundleFormat::Apks => create_apks(&files, &part)?,
+            BundleFormat::Xapk => {
+                let task = Task::new(30);
+                let output =
+                    task.adb(&catalog.serial, &["shell", "dumpsys", "package", package])?;
+                let package_info = parse_dumpsys_package_info(package, &output);
+                let info = match tool {
+                    Some(tool) => match aapt_info(&task, tool, &files[0]) {
+                        Ok(info) if info.package_name == package => Some(info),
+                        Ok(_) => return Err("基础 APK 包名已改变，请重新扫描。".into()),
+                        Err(e) => {
+                            note = Some(format!("aapt 读取失败，使用设备版本信息：{e}"));
+                            None
+                        }
+                    },
+                    None => {
+                        note = Some("未找到 aapt，使用包名和设备版本信息。".into());
+                        None
+                    }
+                };
+                create_xapk(&files, &part, &package_info, info.as_ref())?;
+            }
+        }
+        publish(&part, &dest)?;
+        dest
+    };
+    Ok(ExportResult {
+        output_file: result.to_string_lossy().into_owned(),
+        package_dir: dir.to_string_lossy().into_owned(),
+        pulled_files: files
+            .into_iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect(),
+        remote_paths,
+        note,
+    })
+}
+
+fn create_apks(files: &[PathBuf], output_file: &Path) -> Result<(), String> {
+    write_zip(files, output_file, None)
+}
+
+fn create_xapk(
+    files: &[PathBuf],
+    output_file: &Path,
+    package_info: &PackageInfo,
+    aapt_info: Option<&AaptInfo>,
+) -> Result<(), String> {
+    let apk_names = files
+        .iter()
+        .map(|path| file_name_from_path(path))
+        .collect::<Result<Vec<_>, _>>()?;
+    let base_apk = apk_names.first().ok_or("缺少已校验的基础 APK")?.clone();
+    let split_apks = apk_names
+        .iter()
+        .filter(|name| *name != &base_apk)
+        .cloned()
+        .collect::<Vec<_>>();
+    let total_size = files
+        .iter()
+        .map(|path| {
+            fs::metadata(path)
+                .map(|meta| meta.len())
+                .map_err(|err| format!("读取文件大小失败：{}", err))
+        })
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .sum::<u64>();
+
+    let manifest = json!({
+        "xapk_version": 2,
+        "package_name": package_info.package_name,
+        "name": aapt_info.and_then(|info| info.label.clone()).unwrap_or_else(|| package_info.package_name.clone()),
+        "version_code": prefer_option(aapt_info.and_then(|info| info.version_code.clone()), package_info.version_code.clone()),
+        "version_name": prefer_option(aapt_info.and_then(|info| info.version_name.clone()), package_info.version_name.clone()),
+        "min_sdk_version": prefer_option(aapt_info.and_then(|info| info.min_sdk_version.clone()), package_info.min_sdk_version.clone()),
+        "target_sdk_version": prefer_option(aapt_info.and_then(|info| info.target_sdk_version.clone()), package_info.target_sdk_version.clone()),
+        "total_size": total_size,
+        "apk_file": base_apk,
+        "split_apks": split_apks,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| format!("生成 XAPK manifest 失败：{}", err))?;
+    write_zip(files, output_file, Some(("manifest.json", manifest_bytes)))
+}
+
+fn write_zip(
+    files: &[PathBuf],
+    output_file: &Path,
+    extra_file: Option<(&str, Vec<u8>)>,
+) -> Result<(), String> {
+    if let Some(parent) = output_file.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败：{}", err))?;
+    }
+    let file = File::create_new(output_file).map_err(|err| format!("创建压缩包失败：{}", err))?;
+    let mut zip = ZipWriter::new(BufWriter::new(file));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+
+    if let Some((name, data)) = extra_file {
+        zip.start_file(name, options)
+            .map_err(|err| format!("写入压缩包失败：{}", err))?;
+        zip.write_all(&data)
+            .map_err(|err| format!("写入压缩包失败：{}", err))?;
+    }
+
+    for apk_path in files {
+        let name = file_name_from_path(apk_path)?;
+        let mut apk_file =
+            File::open(apk_path).map_err(|err| format!("打开 APK 文件失败：{}", err))?;
+        let length = apk_file.metadata().map_err(|e| e.to_string())?.len();
+        zip.start_file(name, options.large_file(length >= u32::MAX as u64))
+            .map_err(|err| format!("写入压缩包失败：{}", err))?;
+        let copied = std::io::copy(&mut apk_file, &mut zip)
+            .map_err(|err| format!("写入压缩包失败：{}", err))?;
+        if copied != length {
+            return Err("打包时 APK 大小发生变化".into());
+        }
+    }
+
+    zip.finish()
+        .map_err(|err| format!("完成压缩包失败：{}", err))?
+        .flush()
+        .map_err(|e| format!("保存压缩包失败：{e}"))?;
+    Ok(())
+}
+
+fn parse_dumpsys_package_info(package_name: &str, output: &str) -> PackageInfo {
+    let mut version_code = None;
+    let mut version_name = None;
+    let mut min_sdk_version = None;
+    let mut target_sdk_version = None;
+
+    for line in output.lines() {
+        let text = line.trim();
+        if let Some(value) = text.strip_prefix("versionName=") {
+            version_name = Some(value.trim().to_string());
+        }
+        for token in text.split_whitespace() {
+            if let Some(value) = token.strip_prefix("versionCode=") {
+                version_code = Some(value.to_string());
+            } else if let Some(value) = token.strip_prefix("minSdk=") {
+                min_sdk_version = Some(value.to_string());
+            } else if let Some(value) = token.strip_prefix("targetSdk=") {
+                target_sdk_version = Some(value.to_string());
+            }
+        }
+    }
+
+    PackageInfo {
+        package_name: package_name.to_string(),
+        version_code,
+        version_name,
+        min_sdk_version,
+        target_sdk_version,
+    }
+}
+
+fn file_name_from_path(path: &Path) -> Result<String, String> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.to_string())
+        .ok_or_else(|| format!("无法从路径解析文件名：{}", path.display()))
+}
+
+fn prefer_option(primary: Option<String>, secondary: Option<String>) -> Option<String> {
+    primary.or(secondary)
+}
+
+fn unix_timestamp_seconds() -> Result<u64, String> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .map_err(|err| format!("读取系统时间失败：{}", err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDir;
+
+    #[test]
+    fn repeated_exports_preserve_earlier_files_and_reject_truncation() {
+        let tmp = TestDir::new();
+        let first = reserve_dir(&tmp.0, "org.example", 42).unwrap();
+        let second = reserve_dir(&tmp.0, "org.example", 42).unwrap();
+        assert_ne!(first, second);
+        let part = first.join("base.apk.part");
+        let dest = first.join("base.apk");
+        fs::write(&part, b"short").unwrap();
+        assert!(verify_apk(&part, 10).is_err());
+        assert!(verify_apk(&part, 5).is_err());
+        assert!(!dest.exists());
+        fs::write(&dest, b"existing").unwrap();
+        assert!(publish(&part, &dest).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"existing");
+    }
+
+    #[cfg(all(feature = "sdk-tests", unix))]
+    #[test]
+    fn adaptive_png_and_split_archives_round_trip() {
+        let tmp = TestDir::new();
+        let root = &tmp.0;
+        let tool = crate::presentation::aapt_path().expect("需要 Android SDK Build Tools");
+        let aapt2 = tool.with_file_name("aapt2");
+        let platform = PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap())
+            .join("platforms/android-35/android.jar");
+        let res = root.join("res");
+        for folder in [
+            "mipmap-mdpi",
+            "mipmap-anydpi-v26",
+            "drawable",
+            "drawable-fr",
+        ] {
+            fs::create_dir_all(res.join(folder)).unwrap();
+        }
+        let icon = include_bytes!("../icons/32x32.png");
+        fs::write(res.join("mipmap-mdpi/ic_launcher.png"), icon).unwrap();
+        fs::write(
+            res.join("drawable/fg.png"),
+            include_bytes!("../icons/64x64.png"),
+        )
+        .unwrap();
+        fs::write(res.join("drawable-fr/fg.png"), icon).unwrap();
+        fs::write(res.join("mipmap-anydpi-v26/ic_launcher.xml"),
+            r#"<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@android:color/white"/><foreground android:drawable="@drawable/fg"/></adaptive-icon>"#).unwrap();
+        fs::write(root.join("AndroidManifest.xml"),
+            r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.test" android:versionCode="7" android:versionName="1.2"><uses-sdk android:minSdkVersion="23" android:targetSdkVersion="35"/><application android:label="资源测试" android:icon="@mipmap/ic_launcher" android:hasCode="false"/></manifest>"#).unwrap();
+        for args in [
+            vec!["compile", "--dir", "res", "-o", "res.zip"],
+            vec![
+                "link",
+                "-I",
+                platform.to_str().unwrap(),
+                "--manifest",
+                "AndroidManifest.xml",
+                "-o",
+                "base.apk",
+                "--split",
+                "split_config.fr.apk:fr",
+                "res.zip",
+            ],
+        ] {
+            assert!(std::process::Command::new(&aapt2)
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap()
+                .success());
+        }
+        let files = [root.join("base.apk"), root.join("split_config.fr.apk")];
+        for path in &files {
+            verify_apk(path, path.metadata().unwrap().len()).unwrap();
+        }
+        let task = Task::new(10);
+        let app = crate::device::InstalledApp {
+            package_name: "org.example.test".into(),
+            base_apk_path: files[0].display().to_string(),
+            version_code: Some("7".into()),
+        };
+        let (data, warning) = crate::presentation::inspect(
+            File::open(&files[0]).unwrap(),
+            &app,
+            &task,
+            Some(&tool),
+            root,
+        )
+        .unwrap();
+        assert_eq!(warning, None);
+        assert_eq!(data.label.as_deref(), Some("资源测试"));
+        assert!(data
+            .icon_data_url
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        let info = aapt_info(&task, &tool, &files[0]).unwrap();
+        let package = PackageInfo {
+            package_name: app.package_name,
+            version_code: None,
+            version_name: None,
+            min_sdk_version: None,
+            target_sdk_version: None,
+        };
+        let apks = root.join("app.apks");
+        let xapk = root.join("app.xapk");
+        create_apks(&files, &apks).unwrap();
+        create_xapk(&files, &xapk, &package, Some(&info)).unwrap();
+        for path in [&apks, &xapk] {
+            let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+            assert_eq!(zip.len(), if path == &apks { 2 } else { 3 });
+            for file in &files {
+                let mut member = zip.by_name(&file_name_from_path(file).unwrap()).unwrap();
+                assert_eq!(member.compression(), CompressionMethod::Stored);
+                let mut bytes = Vec::new();
+                member.read_to_end(&mut bytes).unwrap();
+                assert_eq!(bytes, fs::read(file).unwrap());
+            }
+            if path == &xapk {
+                let manifest: serde_json::Value =
+                    serde_json::from_reader(zip.by_name("manifest.json").unwrap()).unwrap();
+                assert_eq!(manifest["apk_file"], "base.apk");
+                assert_eq!(manifest["split_apks"], json!(["split_config.fr.apk"]));
+                assert_eq!(manifest["name"], "资源测试");
+                assert_eq!(manifest["version_code"], "7");
+                assert_eq!(manifest["version_name"], "1.2");
+                assert_eq!(manifest["min_sdk_version"], "23");
+                assert_eq!(manifest["target_sdk_version"], "35");
+            }
+        }
+    }
+}

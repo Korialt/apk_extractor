@@ -49,8 +49,10 @@ checksum = "7f202df86484c868dbad7eaa557ef785d5c66295e41b460ef922eca0723b842c"
 
 [[package]]
 name = "apk-extract-gui"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
+ "asc-arsc",
+ "asc-axml",
  "base64 0.22.1",
  "serde",
  "serde_json",
@@ -59,6 +61,32 @@ dependencies = [
  "tauri-plugin-dialog",
  "zip",
 ]
+
+[[package]]
+name = "asc-arsc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34977595146fe3536426019768c8e1b8aae228387f6c1a6bb1d5e797a5d1fb82"
+dependencies = [
+ "asc-axml",
+ "asc-query",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "asc-axml"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3e9c71bcf0f4ca1f9e8e252dc892a0c882781ed4099c78d7d371805e78865de"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "asc-query"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e59421e3a2b5754672a363b9603f92475f51219750e6bf86759f1cd1c3b95f5"
 
 [[package]]
 name = "atk"

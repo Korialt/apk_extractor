@@ -2,8 +2,7 @@ import type { AppEntry, Device } from "./types";
 
 export function matchesQuery(app: AppEntry, text: string): boolean {
   return !text || app.packageName.toLowerCase().includes(text)
-    || app.baseApkPath.toLowerCase().includes(text)
-    || (app.label?.toLowerCase().includes(text) ?? false);
+    || app.baseApkPath.toLowerCase().includes(text);
 }
 
 export function nextApp(
@@ -38,5 +37,15 @@ export function errorText(error: unknown): string {
 }
 
 export function formatSize(bytes: number): string {
+  if (bytes >= 1073741824) return `${(bytes / 1073741824).toFixed(2)} GiB`;
+  if (bytes < 1024) return `${bytes} B`;
   return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MiB` : `${Math.ceil(bytes / 1024)} KiB`;
+}
+
+export function compressionSummary(original: number, output: number): string {
+  if (original <= 0 || output <= 0) throw new Error("文件大小必须为正数");
+  const ratio = (output / original * 100).toFixed(1);
+  const delta = original - output;
+  if (delta === 0) return "大小不变";
+  return `压缩后为原始的 ${ratio}% · ${delta > 0 ? "节省" : "增加"} ${formatSize(Math.abs(delta))}`;
 }

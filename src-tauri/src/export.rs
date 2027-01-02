@@ -1,8 +1,8 @@
 use crate::{
     command::Task,
     device::Catalog,
-    presentation::{aapt_info, AaptInfo},
-    remote::file_size,
+    remote,
+    xapk::{aapt_info, aapt_path, AaptInfo},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -22,6 +22,8 @@ pub struct ExportResult {
     pulled_files: Vec<String>,
     remote_paths: Vec<String>,
     note: Option<String>,
+    original_bytes: u64,
+    output_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -45,13 +47,6 @@ impl BundleFormat {
         match self {
             BundleFormat::Apks => "apks",
             BundleFormat::Xapk => "xapk",
-        }
-    }
-
-    fn label(&self) -> &'static str {
-        match self {
-            BundleFormat::Apks => "APKS",
-            BundleFormat::Xapk => "XAPK",
         }
     }
 }
@@ -103,27 +98,101 @@ fn publish(part: &Path, output: &Path) -> Result<(), String> {
     fs::rename(part, output).map_err(|e| format!("完成导出文件失败：{e}"))
 }
 
+#[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Compression {
+    Store,
+    Fast,
+    Standard,
+    Maximum,
+}
+
+impl Compression {
+    fn options(self) -> SimpleFileOptions {
+        let level = match self {
+            Self::Store => {
+                return SimpleFileOptions::default().compression_method(CompressionMethod::Stored)
+            }
+            Self::Fast => 1,
+            Self::Standard => 6,
+            Self::Maximum => 9,
+        };
+        SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .compression_level(Some(level))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportOptions {
+    output_dir: String,
+    bundle_format: BundleFormat,
+    compression: Compression,
+    keep_splits: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    pub paths: Vec<String>,
+    pub sizes: Vec<u64>,
+    pub original_bytes: u64,
+}
+
+pub fn preview(catalog: &Catalog, package: &str) -> Result<Preview, String> {
+    let task = Task::new(25);
+    let paths = catalog.paths(&task, package)?;
+    let sizes = remote::sizes(&task, &catalog.serial, &paths)?;
+    let original_bytes = sizes.iter().sum();
+    Ok(Preview {
+        paths,
+        sizes,
+        original_bytes,
+    })
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Progress {
+    message: String,
+    completed: u64,
+    total: u64,
+}
+
+type Notify<'a> = dyn Fn(Progress) -> Result<(), String> + 'a;
+
 pub fn export(
     catalog: &Catalog,
     package: &str,
-    output: &str,
-    format: BundleFormat,
-    tool: Option<&Path>,
-    progress: impl Fn(String) -> Result<(), String>,
+    options: ExportOptions,
+    progress: &Notify<'_>,
 ) -> Result<ExportResult, String> {
-    if output.trim().is_empty() {
+    let ExportOptions {
+        output_dir,
+        bundle_format,
+        compression,
+        keep_splits,
+    } = options;
+    if output_dir.trim().is_empty() {
         return Err("请选择输出目录。".into());
     }
-    let remote_paths = catalog.paths(&Task::new(15), package)?;
+    // 点击导出时重新核对路径和大小，不能沿用预览时的安装状态。
+    let Preview {
+        paths: remote_paths,
+        sizes,
+        original_bytes,
+    } = preview(catalog, package)?;
     let single = remote_paths.len() == 1;
-    let root = std::path::absolute(output).map_err(|e| format!("输出路径无效：{e}"))?;
+    let root = std::path::absolute(output_dir).map_err(|e| format!("输出路径无效：{e}"))?;
     let dir = reserve_dir(&root, package, unix_timestamp_seconds()?)?;
     let apk_dir = if single { dir.clone() } else { dir.join("apk") };
     if !single {
         fs::create_dir(&apk_dir).map_err(|e| format!("创建 APK 目录失败：{e}"))?;
     }
     let mut files = Vec::new();
-    for (index, remote) in remote_paths.iter().enumerate() {
+    let mut pulled = 0;
+    for (index, (remote, &size)) in remote_paths.iter().zip(&sizes).enumerate() {
         let name = if single {
             format!("{package}.apk")
         } else {
@@ -131,13 +200,11 @@ pub fn export(
         };
         let dest = apk_dir.join(&name);
         let part = apk_dir.join(format!("{name}.part"));
-        let size = file_size(&Task::new(10), &catalog.serial, remote)?;
-        progress(format!(
-            "正在提取 {}/{} · {name}（{:.1} MiB）",
-            index + 1,
-            remote_paths.len(),
-            size as f64 / 1048576.0
-        ))?;
+        progress(Progress {
+            message: format!("提取 {}/{} · {name}", index + 1, remote_paths.len()),
+            completed: pulled,
+            total: original_bytes,
+        })?;
         Task::new(1800).adb(
             &catalog.serial,
             &["pull", remote, part.to_str().ok_or("输出路径编码无效")?],
@@ -145,42 +212,62 @@ pub fn export(
         verify_apk(&part, size)?;
         publish(&part, &dest)?;
         files.push(dest);
+        pulled += size;
     }
     let mut note = None;
     let result = if single {
         note = Some("单 APK 应用已直接导出。".into());
         files[0].clone()
     } else {
-        let dest = dir.join(format!("{package}.{}", format.extension()));
-        let part = dir.join(format!("{package}.{}.part", format.extension()));
-        progress(format!("正在生成 {} 文件…", format.label()))?;
-        match format {
-            BundleFormat::Apks => create_apks(&files, &part)?,
+        let dest = dir.join(format!("{package}.{}", bundle_format.extension()));
+        let manifest = match bundle_format {
+            BundleFormat::Apks => None,
             BundleFormat::Xapk => {
                 let task = Task::new(30);
                 let output =
                     task.adb(&catalog.serial, &["shell", "dumpsys", "package", package])?;
                 let package_info = parse_dumpsys_package_info(package, &output);
-                let info = match tool {
-                    Some(tool) => match aapt_info(&task, tool, &files[0]) {
+                let info = match aapt_path() {
+                    Some(tool) => match aapt_info(&task, &tool, &files[0]) {
                         Ok(info) if info.package_name == package => Some(info),
                         Ok(_) => return Err("基础 APK 包名已改变，请重新扫描。".into()),
                         Err(e) => {
-                            note = Some(format!("aapt 读取失败，使用设备版本信息：{e}"));
+                            note = Some(format!("使用设备信息生成清单，读取本地版本信息失败：{e}"));
                             None
                         }
                     },
-                    None => {
-                        note = Some("未找到 aapt，使用包名和设备版本信息。".into());
-                        None
-                    }
+                    None => None,
                 };
-                create_xapk(&files, &part, &package_info, info.as_ref())?;
+                Some(xapk_manifest(
+                    &files,
+                    &package_info,
+                    info.as_ref(),
+                    original_bytes,
+                )?)
+            }
+        };
+        let archive = Archive {
+            files: &files,
+            sizes: &sizes,
+            manifest: manifest.as_deref(),
+            compression,
+        };
+        archive.save(&dest, progress)?;
+        // 成品已经完整回读验证并发布。清理失败时仍然返回实际留存的路径。
+        if !keep_splits {
+            let (remaining, warnings) = remove_splits(&apk_dir, files);
+            files = remaining;
+            if !warnings.is_empty() {
+                let mut messages: Vec<_> = note.into_iter().collect();
+                messages.extend(warnings);
+                note = Some(messages.join("，"));
             }
         }
-        publish(&part, &dest)?;
         dest
     };
+    let output_bytes = fs::metadata(&result)
+        .map_err(|e| format!("读取成品大小失败：{e}"))?
+        .len();
     Ok(ExportResult {
         output_file: result.to_string_lossy().into_owned(),
         package_dir: dir.to_string_lossy().into_owned(),
@@ -190,19 +277,34 @@ pub fn export(
             .collect(),
         remote_paths,
         note,
+        original_bytes,
+        output_bytes,
     })
 }
 
-fn create_apks(files: &[PathBuf], output_file: &Path) -> Result<(), String> {
-    write_zip(files, output_file, None)
+fn remove_splits(dir: &Path, files: Vec<PathBuf>) -> (Vec<PathBuf>, Vec<String>) {
+    let mut warnings = Vec::new();
+    let mut remaining = Vec::new();
+    for path in files {
+        if let Err(e) = fs::remove_file(&path) {
+            warnings.push(format!("无法移除临时分包 {}：{e}", path.display()));
+            remaining.push(path);
+        }
+    }
+    if remaining.is_empty() {
+        if let Err(e) = fs::remove_dir(dir) {
+            warnings.push(format!("已保留分包目录：{e}"));
+        }
+    }
+    (remaining, warnings)
 }
 
-fn create_xapk(
+fn xapk_manifest(
     files: &[PathBuf],
-    output_file: &Path,
     package_info: &PackageInfo,
     aapt_info: Option<&AaptInfo>,
-) -> Result<(), String> {
+    total_size: u64,
+) -> Result<Vec<u8>, String> {
     let apk_names = files
         .iter()
         .map(|path| file_name_from_path(path))
@@ -213,16 +315,6 @@ fn create_xapk(
         .filter(|name| *name != &base_apk)
         .cloned()
         .collect::<Vec<_>>();
-    let total_size = files
-        .iter()
-        .map(|path| {
-            fs::metadata(path)
-                .map(|meta| meta.len())
-                .map_err(|err| format!("读取文件大小失败：{}", err))
-        })
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .sum::<u64>();
 
     let manifest = json!({
         "xapk_version": 2,
@@ -236,49 +328,137 @@ fn create_xapk(
         "apk_file": base_apk,
         "split_apks": split_apks,
     });
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| format!("生成 XAPK manifest 失败：{}", err))?;
-    write_zip(files, output_file, Some(("manifest.json", manifest_bytes)))
+    serde_json::to_vec_pretty(&manifest).map_err(|e| format!("生成 XAPK manifest 失败：{e}"))
 }
 
-fn write_zip(
-    files: &[PathBuf],
-    output_file: &Path,
-    extra_file: Option<(&str, Vec<u8>)>,
-) -> Result<(), String> {
-    if let Some(parent) = output_file.parent() {
-        fs::create_dir_all(parent).map_err(|err| format!("创建输出目录失败：{}", err))?;
-    }
-    let file = File::create_new(output_file).map_err(|err| format!("创建压缩包失败：{}", err))?;
-    let mut zip = ZipWriter::new(BufWriter::new(file));
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+struct Archive<'a> {
+    files: &'a [PathBuf],
+    sizes: &'a [u64],
+    manifest: Option<&'a [u8]>,
+    compression: Compression,
+}
 
-    if let Some((name, data)) = extra_file {
-        zip.start_file(name, options)
-            .map_err(|err| format!("写入压缩包失败：{}", err))?;
-        zip.write_all(&data)
-            .map_err(|err| format!("写入压缩包失败：{}", err))?;
-    }
-
-    for apk_path in files {
-        let name = file_name_from_path(apk_path)?;
-        let mut apk_file =
-            File::open(apk_path).map_err(|err| format!("打开 APK 文件失败：{}", err))?;
-        let length = apk_file.metadata().map_err(|e| e.to_string())?.len();
-        zip.start_file(name, options.large_file(length >= u32::MAX as u64))
-            .map_err(|err| format!("写入压缩包失败：{}", err))?;
-        let copied = std::io::copy(&mut apk_file, &mut zip)
-            .map_err(|err| format!("写入压缩包失败：{}", err))?;
-        if copied != length {
-            return Err("打包时 APK 大小发生变化".into());
+impl Archive<'_> {
+    fn save(&self, dest: &Path, notify: &Notify<'_>) -> Result<(), String> {
+        if self.files.len() < 2 || self.files.len() != self.sizes.len() || self.sizes.contains(&0) {
+            return Err("分包数量或大小不正确".into());
         }
+        let part = dest.with_added_extension("part");
+        self.write(&part, notify)
+            .map_err(|e| format!("打包失败，原始分包已保留：{e}"))?;
+        self.verify(&part, notify)
+            .map_err(|e| format!("归档校验失败，原始分包已保留：{e}"))?;
+        publish(&part, dest)
     }
 
-    zip.finish()
-        .map_err(|err| format!("完成压缩包失败：{}", err))?
-        .flush()
-        .map_err(|e| format!("保存压缩包失败：{e}"))?;
+    fn write(&self, path: &Path, notify: &Notify<'_>) -> Result<(), String> {
+        let file = File::create_new(path).map_err(|e| e.to_string())?;
+        let mut zip = ZipWriter::new(BufWriter::new(file));
+        let options = self.compression.options();
+        if let Some(bytes) = self.manifest {
+            zip.start_file("manifest.json", options)
+                .map_err(|e| e.to_string())?;
+            zip.write_all(bytes).map_err(|e| e.to_string())?;
+        }
+        let mut counter = Progress::start("正在打包", self.sizes, notify)?;
+        let mut buffer = vec![0; 256 * 1024];
+        for (file, &size) in self.files.iter().zip(self.sizes) {
+            let mut source = File::open(file).map_err(|e| e.to_string())?;
+            zip.start_file(
+                file_name_from_path(file)?,
+                options.large_file(size >= u32::MAX as u64),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut remaining = size;
+            while remaining != 0 {
+                let count = remaining.min(buffer.len() as u64) as usize;
+                source
+                    .read_exact(&mut buffer[..count])
+                    .map_err(|e| e.to_string())?;
+                zip.write_all(&buffer[..count]).map_err(|e| e.to_string())?;
+                remaining -= count as u64;
+                counter.advance(count, notify)?;
+            }
+            check_end(&mut source)?;
+        }
+        let mut writer = zip.finish().map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        writer.get_ref().sync_all().map_err(|e| e.to_string())
+    }
+
+    fn verify(&self, path: &Path, notify: &Notify<'_>) -> Result<(), String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut zip = ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
+        if zip.len() != self.files.len() + usize::from(self.manifest.is_some()) {
+            return Err("归档中的文件数量不符".into());
+        }
+        if let Some(expected) = self.manifest {
+            let mut entry = zip.by_name("manifest.json").map_err(|e| e.to_string())?;
+            let mut buf = vec![0; expected.len()];
+            entry.read_exact(&mut buf).map_err(|e| e.to_string())?;
+            check_end(&mut entry)?;
+            if buf != expected {
+                return Err("清单内容不一致".into());
+            }
+        }
+        let mut counter = Progress::start("正在校验", self.sizes, notify)?;
+        let mut original = vec![0; 256 * 1024];
+        let mut unpacked = vec![0; original.len()];
+        for (file, &size) in self.files.iter().zip(self.sizes) {
+            let name = file_name_from_path(file)?;
+            let mut source = File::open(file).map_err(|e| e.to_string())?;
+            let mut member = zip.by_name(&name).map_err(|e| e.to_string())?;
+            if member.size() != size {
+                return Err(format!("{name} 的大小不一致"));
+            }
+            let mut remaining = size;
+            while remaining != 0 {
+                let count = remaining.min(original.len() as u64) as usize;
+                source
+                    .read_exact(&mut original[..count])
+                    .map_err(|e| e.to_string())?;
+                member
+                    .read_exact(&mut unpacked[..count])
+                    .map_err(|e| e.to_string())?;
+                if original[..count] != unpacked[..count] {
+                    return Err(format!("{name} 的内容不一致"));
+                }
+                remaining -= count as u64;
+                counter.advance(count, notify)?;
+            }
+            check_end(&mut source)?;
+            check_end(&mut member)?;
+        }
+        Ok(())
+    }
+}
+
+fn check_end(input: &mut impl Read) -> Result<(), String> {
+    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("文件超出预期大小".into());
+    }
     Ok(())
+}
+
+impl Progress {
+    fn start(message: &str, sizes: &[u64], notify: &Notify<'_>) -> Result<Self, String> {
+        let progress = Self {
+            message: message.into(),
+            total: sizes.iter().sum(),
+            completed: 0,
+        };
+        notify(progress.clone())?;
+        Ok(progress)
+    }
+
+    fn advance(&mut self, bytes: usize, notify: &Notify<'_>) -> Result<(), String> {
+        let previous = self.completed * 100 / self.total;
+        self.completed += bytes as u64;
+        if self.completed * 100 / self.total != previous {
+            notify(self.clone())?;
+        }
+        Ok(())
+    }
 }
 
 fn parse_dumpsys_package_info(package_name: &str, output: &str) -> PackageInfo {
@@ -336,6 +516,19 @@ mod tests {
     use crate::tests::TestDir;
 
     #[test]
+    fn export_options_match_desktop_requests() {
+        let mut value = json!({
+            "outputDir":"exports", "bundleFormat":"xapk", "compression":"standard", "keepSplits":false
+        });
+        let request: ExportOptions = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(request.compression, Compression::Standard);
+        assert!(!request.keep_splits);
+        assert!(matches!(request.bundle_format, BundleFormat::Xapk));
+        value["compression"] = json!("invalid");
+        assert!(serde_json::from_value::<ExportOptions>(value).is_err());
+    }
+
+    #[test]
     fn repeated_exports_preserve_earlier_files_and_reject_truncation() {
         let tmp = TestDir::new();
         let first = reserve_dir(&tmp.0, "org.example", 42).unwrap();
@@ -352,12 +545,96 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), b"existing");
     }
 
+    #[test]
+    fn all_levels_round_trip_and_cleanup_only_removes_current_splits() {
+        use std::cell::RefCell;
+        let tmp = TestDir::new();
+        let dir = tmp.0.join("apk");
+        fs::create_dir(&dir).unwrap();
+        let files = [dir.join("base.apk"), dir.join("split.apk")];
+        let sizes = [524288, 32768];
+        for (file, &size) in files.iter().zip(&sizes) {
+            fs::write(
+                file,
+                (0u8..=255).cycle().take(size as usize).collect::<Vec<_>>(),
+            )
+            .unwrap();
+        }
+        let progress = RefCell::new(Vec::new());
+        let notify = |p: Progress| {
+            progress.borrow_mut().push(p);
+            Ok(())
+        };
+        for (compression, level) in [
+            (Compression::Store, None),
+            (Compression::Fast, Some(1)),
+            (Compression::Standard, Some(6)),
+            (Compression::Maximum, Some(9)),
+        ] {
+            let dest = tmp.0.join(format!("{compression:?}.apks"));
+            let archive = Archive {
+                files: &files,
+                sizes: &sizes,
+                compression,
+                manifest: None,
+            };
+            assert_eq!(compression.options().get_compression_level(), level);
+            archive.save(&dest, &notify).unwrap();
+            let size = dest.metadata().unwrap().len();
+            if level.is_some() {
+                assert!(size < sizes[0]);
+            } else {
+                assert!(size > sizes.iter().sum::<u64>());
+            }
+            assert_eq!(
+                progress.borrow().last().unwrap().completed,
+                sizes.iter().sum::<u64>()
+            );
+            assert!(files.iter().all(|p| p.is_file()));
+        }
+        let keep = dir.join("other.apk");
+        fs::write(&keep, b"keep").unwrap();
+        let (left, warnings) = remove_splits(&dir, files.to_vec());
+        assert!(left.is_empty());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(fs::read(&keep).unwrap(), b"keep");
+        assert!(files.iter().all(|p| !p.exists()));
+    }
+
+    #[test]
+    fn changed_contents_fail_archive_verification() {
+        let tmp = TestDir::new();
+        let files = [tmp.0.join("base.apk"), tmp.0.join("split.apk")];
+        fs::write(&files[0], b"abc").unwrap();
+        fs::write(&files[1], b"def").unwrap();
+        let archive = Archive {
+            files: &files,
+            sizes: &[3, 3],
+            compression: Compression::Standard,
+            manifest: None,
+        };
+        let part = tmp.0.join("test.part");
+        let events = std::cell::Cell::new(0);
+        let notify = |_: Progress| {
+            events.set(events.get() + 1);
+            Ok(())
+        };
+        archive.write(&part, &notify).unwrap();
+        fs::write(&files[1], b"DEF").unwrap();
+        assert!(archive
+            .verify(&part, &notify)
+            .unwrap_err()
+            .contains("不一致"));
+        assert!(files.iter().all(|path| path.is_file()));
+        assert!(events.get() > 0);
+    }
+
     #[cfg(all(feature = "sdk-tests", unix))]
     #[test]
     fn adaptive_png_and_split_archives_round_trip() {
         let tmp = TestDir::new();
         let root = &tmp.0;
-        let tool = crate::presentation::aapt_path().expect("需要 Android SDK Build Tools");
+        let tool = crate::xapk::aapt_path().expect("需要 Android SDK Build Tools");
         let aapt2 = tool.with_file_name("aapt2");
         let platform = PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap())
             .join("platforms/android-35/android.jar");
@@ -414,16 +691,10 @@ mod tests {
             base_apk_path: files[0].display().to_string(),
             version_code: Some("7".into()),
         };
-        let (data, warning) = crate::presentation::inspect(
-            File::open(&files[0]).unwrap(),
-            &app,
-            &task,
-            Some(&tool),
-            root,
-        )
-        .unwrap();
-        assert_eq!(warning, None);
-        assert_eq!(data.label.as_deref(), Some("资源测试"));
+        let data = crate::presentation::Icons::default()
+            .inspect(File::open(&files[0]).unwrap(), &app.package_name, true)
+            .unwrap()
+            .unwrap();
         assert!(data
             .icon_data_url
             .unwrap()
@@ -438,14 +709,41 @@ mod tests {
         };
         let apks = root.join("app.apks");
         let xapk = root.join("app.xapk");
-        create_apks(&files, &apks).unwrap();
-        create_xapk(&files, &xapk, &package, Some(&info)).unwrap();
+        let sizes = files.each_ref().map(|file| file.metadata().unwrap().len());
+        let manifest = xapk_manifest(&files, &package, Some(&info), sizes.iter().sum()).unwrap();
+        let log = std::cell::RefCell::new(Vec::new());
+        let notify = |p: Progress| {
+            log.borrow_mut().push(p);
+            Ok(())
+        };
+        let archive = Archive {
+            files: &files,
+            sizes: &sizes,
+            compression: Compression::Store,
+            manifest: None,
+        };
+        archive.save(&apks, &notify).unwrap();
+        Archive {
+            manifest: Some(&manifest),
+            compression: Compression::Standard,
+            ..archive
+        }
+        .save(&xapk, &notify)
+        .unwrap();
+        assert!(log.borrow().iter().any(|p| p.completed == p.total));
         for path in [&apks, &xapk] {
             let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
             assert_eq!(zip.len(), if path == &apks { 2 } else { 3 });
             for file in &files {
                 let mut member = zip.by_name(&file_name_from_path(file).unwrap()).unwrap();
-                assert_eq!(member.compression(), CompressionMethod::Stored);
+                assert_eq!(
+                    member.compression(),
+                    if path == &apks {
+                        CompressionMethod::Stored
+                    } else {
+                        CompressionMethod::Deflated
+                    }
+                );
                 let mut bytes = Vec::new();
                 member.read_to_end(&mut bytes).unwrap();
                 assert_eq!(bytes, fs::read(file).unwrap());

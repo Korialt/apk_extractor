@@ -52,7 +52,8 @@ body {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -76,7 +77,8 @@ button.primary {
   color: #ffffff;
 }
 
-input {
+input,
+select {
   min-width: 0;
   border: 1px solid var(--border);
   border-radius: 6px;
@@ -100,7 +102,7 @@ input::placeholder {
 .sidebar {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   border-right: 1px solid var(--border);
   background: var(--sidebar);
   padding: 22px;
@@ -133,7 +135,8 @@ input::placeholder {
 
 .panel {
   display: grid;
-  gap: 12px;
+  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .panel-title {
@@ -169,8 +172,37 @@ input::placeholder {
   overflow-wrap: anywhere;
 }
 
-.panel {
-  grid-template-columns: minmax(0, 1fr);
+.user-field select, .user-field input {
+  padding: 8px;
+}
+
+.retain, .size-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+}
+
+.retain input {
+  margin: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.size-row {
+  justify-content: space-between;
+  color: var(--heading-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.size-row strong {
+  color: var(--accent-text);
+}
+
+.app-main small, .selected-app small {
+  color: var(--muted);
+  font-size: 12px;
 }
 
 .stop {
@@ -364,7 +396,7 @@ input::placeholder {
   height: 40px;
   border-radius: 8px;
   object-fit: contain;
-  background: var(--surface-alt);
+  background: var(--surface-alt) center / cover no-repeat;
 }
 
 .app-icon.placeholder {

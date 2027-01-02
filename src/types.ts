@@ -13,7 +13,7 @@ export interface InstalledApp {
 }
 
 export interface Presentation {
-  label: string | null;
+  background: string | null;
   iconDataUrl: string | null;
 }
 
@@ -26,7 +26,12 @@ export interface Catalog {
   userId: number;
   apps: InstalledApp[];
   hasVersions: boolean;
-  hasAapt: boolean;
+  timing: {
+    userMs: number | null;
+    packagesMs: number;
+    retryMs: number | null;
+    parseMs: number;
+  };
 }
 
 export interface CacheBatch {
@@ -38,9 +43,33 @@ export interface CacheBatch {
 export interface Details extends Presentation {
   transferred: number;
   warning: string | null;
+  notice: string | null;
+}
+
+export type Compression = "store" | "fast" | "standard" | "maximum";
+
+export interface ExportOptions {
+  outputDir: string;
+  bundleFormat: BundleFormat;
+  compression: Compression;
+  keepSplits: boolean;
+}
+
+export interface Preview {
+  paths: string[];
+  sizes: number[];
+  originalBytes: number;
+}
+
+export interface ExportProgress {
+  message: string;
+  completed: number;
+  total: number;
 }
 
 export interface ExportResult {
+  originalBytes: number;
+  outputBytes: number;
   outputFile: string;
   packageDir: string;
   pulledFiles: string[];

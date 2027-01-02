@@ -88,13 +88,13 @@ fn paths_must_include_the_selected_base_and_unique_siblings() {
 }
 
 #[test]
-fn cache_matches_exact_user_device_version_path_and_tool() {
+fn cache_matches_exact_user_device_version_path_and_icon_revision() {
     let dir = TestDir::new();
     let root = &dir.0;
     let source = catalog();
-    let key = |c: &Catalog| cache::Key::new(c, &c.apps[0], None);
+    let key = |c: &Catalog| cache::Key::new(c, &c.apps[0]);
     let data = Presentation {
-        label: Some("测试".into()),
+        background: None,
         icon_data_url: None,
     };
     key(&source).write(root, &data).unwrap();
@@ -111,12 +111,12 @@ fn cache_matches_exact_user_device_version_path_and_tool() {
     changed = source.clone();
     changed.apps[0].base_apk_path = "/data/app/new/base.apk".into();
     assert!(key(&changed).read(root).unwrap().is_none());
-    assert!(
-        cache::Key::new(&source, &source.apps[0], Some(Path::new("aapt")))
-            .read(root)
-            .unwrap()
-            .is_none()
-    );
+    let cache_path = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    old["key"]["icon_revision"] = 1.into();
+    fs::write(&cache_path, old.to_string()).unwrap();
+    assert!(key(&source).read(root).unwrap().is_none());
     key(&changed).write(root, &data).unwrap();
     assert!(key(&source).read(root).unwrap().is_none());
     fs::write(root.join("other.json"), b"{}").unwrap();
@@ -129,11 +129,11 @@ fn cache_matches_exact_user_device_version_path_and_tool() {
 fn expired_and_invalid_cache_entries_are_not_hits() {
     let dir = TestDir::new();
     let c = catalog();
-    let key = cache::Key::new(&c, &c.apps[0], None);
+    let key = cache::Key::new(&c, &c.apps[0]);
     key.write(
         &dir.0,
         &Presentation {
-            label: None,
+            background: None,
             icon_data_url: None,
         },
     )
@@ -180,10 +180,10 @@ fn sparse_reads_are_binary_exact_cached_and_skip_unrelated_entries() {
         file.read_exact(&mut buffer).map_err(|e| e.to_string())?;
         Ok(buffer)
     });
-    let (data, warn) =
-        presentation::inspect(&mut reader, &catalog().apps[0], &Task::new(3), None, &dir.0)
-            .unwrap();
-    assert!(warn.is_none());
+    let data = presentation::Icons::default()
+        .inspect(&mut reader, "org.example", true)
+        .unwrap()
+        .unwrap();
     assert_eq!(
         data.icon_data_url,
         Some(format!("data:image/png;base64,{}", STANDARD.encode(ICON)))
@@ -199,19 +199,12 @@ fn sparse_reads_are_binary_exact_cached_and_skip_unrelated_entries() {
 }
 
 #[test]
-fn oversized_icons_produce_warning_and_no_data_url() {
-    let dir = TestDir::new();
+fn oversized_icons_produce_no_data_url() {
     let bytes = resources(&vec![0; 1024 * 1024 + 1]);
-    let (data, warning) = presentation::inspect(
-        Cursor::new(bytes),
-        &catalog().apps[0],
-        &Task::new(3),
-        None,
-        &dir.0,
-    )
-    .unwrap();
-    assert!(warning.is_some());
-    assert!(data.icon_data_url.is_none());
+    let err = presentation::Icons::default()
+        .inspect(Cursor::new(bytes), "org.example", true)
+        .unwrap_err();
+    assert!(err.contains("超过限制"));
 }
 
 #[cfg(unix)]
@@ -240,33 +233,161 @@ fn cancellation_and_timeout_reap_running_processes() {
 
 #[cfg(all(feature = "sdk-tests", unix))]
 #[test]
-fn android_sdk_resources_via_real_dd_and_aapt() {
+fn android_sdk_resources_via_real_dd_without_aapt() {
     let root = TestDir::new();
     let path = PathBuf::from(std::env::var_os("ANDROID_HOME").expect("必须设置 ANDROID_HOME"))
         .join("platforms/android-35/android.jar");
     let length = path.metadata().unwrap().len();
-    let catalog = device::InstalledApp {
-        package_name: "android".into(),
-        base_apk_path: path.display().to_string(),
-        version_code: Some("35".into()),
-    };
     let task = Task::new(30);
-    let tool = presentation::aapt_path().expect("需要 Android SDK Build Tools");
     let mut count = 0;
     let mut reader = remote::ApkReader::new(length, |offset, size| {
         count += 1;
-        let args = remote::dd_args(path.to_str().unwrap(), offset, size);
-        task.run(Path::new("dd"), &args.each_ref().map(String::as_str), size)
+        remote::read_local_page(&task, path.to_str().unwrap(), offset, size)
     });
-    let (partial, warning) =
-        presentation::inspect(&mut reader, &catalog, &task, Some(&tool), &root.0).unwrap();
-    assert_eq!(warning, None);
-    let full = presentation::aapt_info(&task, &tool, &path).unwrap();
-    assert_eq!(partial.label, full.label);
-    assert!(partial.label.is_some());
+    let partial = presentation::Icons::default()
+        .inspect(&mut reader, "android", true)
+        .unwrap()
+        .unwrap();
     assert!(partial.icon_data_url.is_some());
     assert!(reader.transferred < length / 2);
     let bytes = reader.transferred;
     println!("SDK 35 资源包共 {length} 字节，按需读取 {bytes} 字节，dd 执行 {count} 次");
     assert_eq!(fs::read_dir(&root.0).unwrap().count(), 0);
+}
+
+#[test]
+fn combined_listing_requires_the_actual_user() {
+    let listing = "package:/data/app/~~x==/a-b==/base.apk=org.example versionCode:1";
+    let response = format!("10\r\n{listing}");
+    let (id, rows) = device::split_user_list(&response).unwrap();
+    assert_eq!(id, 10);
+    assert_eq!(rows, listing);
+    assert!(device::split_user_list(listing).is_err());
+    assert!(device::split_user_list("error\n").is_err());
+    assert!(device::may_contain_icons(
+        "/data/app/x/split_config.xxhdpi.apk"
+    ));
+    assert!(!device::may_contain_icons(
+        "/data/app/x/split_config.arm64_v8a.apk"
+    ));
+}
+
+#[cfg(all(feature = "sdk-tests", unix))]
+#[test]
+fn shortened_resource_names_and_adaptive_layers_use_manifest_references() {
+    let root = TestDir::new();
+    let res = root.0.join("res");
+    for dir in ["drawable", "values", "mipmap-anydpi-v26"] {
+        fs::create_dir_all(res.join(dir)).unwrap();
+    }
+    fs::write(res.join("drawable/art.png"), ICON).unwrap();
+    fs::write(
+        res.join("drawable/notification_icon.png"),
+        include_bytes!("../icons/64x64.png"),
+    )
+    .unwrap();
+    fs::write(
+        res.join("values/colors.xml"),
+        r##"<resources><color name="brand">#123456</color></resources>"##,
+    )
+    .unwrap();
+    fs::write(res.join("mipmap-anydpi-v26/badge.xml"),r#"<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android"><background android:drawable="@color/brand"/><foreground android:drawable="@drawable/art"/></adaptive-icon>"#).unwrap();
+    fs::write(root.0.join("AndroidManifest.xml"),r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.icon"><uses-sdk android:minSdkVersion="26"/><application android:hasCode="false" android:icon="@mipmap/badge"/></manifest>"#).unwrap();
+    let platform = PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap())
+        .join("platforms/android-35/android.jar");
+    let aapt2 = xapk::aapt_path().unwrap().with_file_name("aapt2");
+    for args in [
+        vec!["compile", "--dir", "res", "-o", "res.zip"],
+        vec![
+            "link",
+            "-I",
+            platform.to_str().unwrap(),
+            "--manifest",
+            "AndroidManifest.xml",
+            "-o",
+            "base.apk",
+            "res.zip",
+        ],
+        vec![
+            "optimize",
+            "--shorten-resource-paths",
+            "--collapse-resource-names",
+            "-o",
+            "short.apk",
+            "base.apk",
+        ],
+    ] {
+        assert!(std::process::Command::new(&aapt2)
+            .args(args)
+            .current_dir(&root.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let mut original = zip::ZipArchive::new(File::open(root.0.join("base.apk")).unwrap()).unwrap();
+    let mut expected = Vec::new();
+    original
+        .by_name("res/drawable/art.png")
+        .unwrap()
+        .read_to_end(&mut expected)
+        .unwrap();
+    let short = root.0.join("short.apk");
+    let shortened = zip::ZipArchive::new(File::open(&short).unwrap()).unwrap();
+    assert!(shortened.index_for_name("res/drawable/art.png").is_none());
+    let icon = presentation::Icons::default()
+        .inspect(File::open(short).unwrap(), "org.example.icon", true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        icon.icon_data_url.unwrap(),
+        format!("data:image/png;base64,{}", STANDARD.encode(expected))
+    );
+    assert_eq!(icon.background.as_deref(), Some("#123456ff"));
+}
+
+#[cfg(all(feature = "sdk-tests", unix))]
+#[test]
+fn density_split_resolves_base_icon_id() {
+    let root = TestDir::new();
+    let res = root.0.join("res/drawable-xxhdpi");
+    fs::create_dir_all(&res).unwrap();
+    fs::write(res.join("badge.png"), ICON).unwrap();
+    fs::write(root.0.join("AndroidManifest.xml"),r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.icon"><uses-sdk android:minSdkVersion="26"/><application android:hasCode="false" android:icon="@drawable/badge"/></manifest>"#).unwrap();
+    let platform = PathBuf::from(std::env::var_os("ANDROID_HOME").unwrap())
+        .join("platforms/android-35/android.jar");
+    let aapt2 = xapk::aapt_path().unwrap().with_file_name("aapt2");
+    for args in [
+        vec!["compile", "--dir", "res", "-o", "res.zip"],
+        vec![
+            "link",
+            "-I",
+            platform.to_str().unwrap(),
+            "--manifest",
+            "AndroidManifest.xml",
+            "-o",
+            "base.apk",
+            "--split",
+            "split_config.xxhdpi.apk:xxhdpi",
+            "res.zip",
+        ],
+    ] {
+        assert!(std::process::Command::new(&aapt2)
+            .args(args)
+            .current_dir(&root.0)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let mut icons = presentation::Icons::default();
+    let base = File::open(root.0.join("base.apk")).unwrap();
+    assert_eq!(icons.inspect(base, "org.example.icon", true).unwrap(), None);
+    let split = File::open(root.0.join("split_config.xxhdpi.apk")).unwrap();
+    let image = icons
+        .inspect(split, "org.example.icon", false)
+        .unwrap()
+        .unwrap();
+    assert!(image
+        .icon_data_url
+        .unwrap()
+        .starts_with("data:image/png;base64,"));
 }

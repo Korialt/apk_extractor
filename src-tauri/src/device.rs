@@ -1,6 +1,15 @@
 use crate::command::Task;
 use serde::Serialize;
-use std::{collections::HashSet, path::Path};
+use std::{collections::HashSet, path::Path, time::Instant};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListTiming {
+    user_ms: Option<u64>,
+    packages_ms: u64,
+    retry_ms: Option<u64>,
+    parse_ms: u64,
+}
 
 #[derive(Clone, Serialize)]
 pub struct Device {
@@ -113,47 +122,86 @@ pub fn parse_list(output: &str, with_versions: bool) -> Result<Vec<InstalledApp>
     Ok(apps)
 }
 
+fn query_packages(
+    task: &Task<'_>,
+    serial: &str,
+    user: Option<u32>,
+    versions: bool,
+) -> Result<(String, std::time::Duration), String> {
+    let flag = if versions { " --show-versioncode" } else { "" };
+    // 同一次 shell 会话先输出用户 ID，再按该 ID 列包，省去一次 adb 进程和设备往返。
+    let script = match user {
+        Some(id) => format!("pm list packages -3 -f --user {id}{flag}"),
+        None => format!(
+            r#"u=$(am get-current-user) || exit 1
+case "$u" in ''|*[!0-9]*) echo '无法获取 Android 当前用户，请指定用户 ID' >&2; exit 1;; esac
+printf '%s\n' "$u"
+pm list packages -3 -f --user "$u"{flag}"#
+        ),
+    };
+    task.timed_shell(serial, &script)
+}
+
+pub fn split_user_list(text: &str) -> Result<(u32, &str), String> {
+    let (id, list) = text.split_once('\n').ok_or("应用列表缺少用户 ID")?;
+    let id = id
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| "无法识别 Android 用户 ID")?;
+    Ok((id, list))
+}
+
 impl Catalog {
-    pub fn scan(task: &Task<'_>, serial: String, user: Option<u32>) -> Result<Self, String> {
-        let user_id = match user {
-            Some(id) => id,
-            None => task
-                .adb(&serial, &["shell", "am", "get-current-user"])?
-                .trim()
-                .parse::<u32>()
-                .map_err(|_| "无法获取 Android 当前用户，请指定用户 ID。")?,
-        };
-        let id = user_id.to_string();
-        let args = [
-            "shell",
-            "pm",
-            "list",
-            "packages",
-            "-3",
-            "-f",
-            "--user",
-            &id,
-            "--show-versioncode",
-        ];
-        let response = task.adb(&serial, &args);
-        // 老版本 pm 会以非零状态或标准输出报告不支持的选项。
+    pub fn scan(
+        task: &Task<'_>,
+        serial: String,
+        user: Option<u32>,
+    ) -> Result<(Self, ListTiming), String> {
+        let start = Instant::now();
+        let mut response = query_packages(task, &serial, user, true);
+        let first_elapsed = start.elapsed();
+        // 老版 pm 有的返回非零状态，有的在标准输出报告不支持的参数。
         let message = match &response {
-            Ok(s) | Err(s) => s.to_ascii_lowercase(),
+            Ok((text, _)) => text,
+            Err(error) => error,
         };
-        let has_versions = !(message.contains("--show-versioncode")
-            && (message.contains("unknown option") || message.contains("unrecognized option")));
-        let output = if has_versions {
-            response?
+        let unsupported = message.contains("--show-versioncode") && {
+            let lower = message.to_ascii_lowercase();
+            lower.contains("unknown option") || lower.contains("unrecognized option")
+        };
+        let mut retry_ms = None;
+        if unsupported {
+            let retry = Instant::now();
+            response = query_packages(task, &serial, user, false);
+            retry_ms = Some(retry.elapsed().as_millis() as u64);
+        }
+        let (output, first) = response?;
+        let parsing = Instant::now();
+        let (user_id, text) = match user {
+            Some(id) => (id, output.as_str()),
+            None => split_user_list(&output)?,
+        };
+        let apps = parse_list(text, !unsupported)?;
+        let user_ms = if user.is_none() && !unsupported {
+            Some(first.as_millis() as u64)
         } else {
-            task.adb(&serial, &args[..8])?
+            None
         };
-        let apps = parse_list(&output, has_versions)?;
-        Ok(Self {
-            serial,
-            user_id,
-            apps,
-            has_versions,
-        })
+        let timing = ListTiming {
+            user_ms,
+            packages_ms: (first_elapsed.as_millis() as u64).saturating_sub(user_ms.unwrap_or(0)),
+            retry_ms,
+            parse_ms: parsing.elapsed().as_millis() as u64,
+        };
+        Ok((
+            Self {
+                serial,
+                user_id,
+                apps,
+                has_versions: !unsupported,
+            },
+            timing,
+        ))
     }
 
     pub fn app(&self, package: &str) -> Result<&InstalledApp, String> {
@@ -201,4 +249,15 @@ pub fn parse_paths(output: &str, base: &str) -> Result<Vec<String>, String> {
         .ok_or("未找到扫描时的基础 APK，请重新扫描。")?;
     paths.swap(0, index);
     Ok(paths)
+}
+
+pub fn may_contain_icons(path: &str) -> bool {
+    let Some(name) = path.rsplit('/').next() else {
+        return false;
+    };
+    // 常规 config 分包中只查询密度或屏幕配置，避免读取 ABI、语言包和资产包。
+    if let Some((_, config)) = name.split_once("config.") {
+        return config.contains("dpi") || config.starts_with("screen");
+    }
+    !name.ends_with("_assets.apk")
 }

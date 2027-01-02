@@ -1,9 +1,10 @@
 [package]
 name = "apk-extract-gui"
-version = "0.3.0"
+version = "0.3.1"
 description = "Android split APK extractor"
 authors = ["APK Extract GUI"]
 edition = "2021"
+rust-version = "1.98"
 
 [lib]
 name = "apk_extract_gui_lib"
@@ -16,6 +17,8 @@ tauri-build = { version = "2", features = [] }
 sdk-tests = []
 
 [dependencies]
+asc-arsc = "0.2.1"
+asc-axml = "0.2.1"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read},
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -10,7 +10,7 @@ use std::{
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
-pub const PAUSED: &str = "导出期间暂停读取应用信息";
+pub const PAUSED: &str = "导出期间暂停读取图标";
 pub const CANCELLED: &str = "扫描已停止";
 const TEXT_LIMIT: usize = 8 * 1024 * 1024;
 
@@ -58,6 +58,28 @@ impl<'a> Task<'a> {
     }
 
     pub fn run(&self, program: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>, String> {
+        self.timed_run(program, args, limit).map(|(data, _)| data)
+    }
+
+    pub fn timed_shell(&self, serial: &str, script: &str) -> Result<(String, Duration), String> {
+        let (data, first) = self.timed_run(
+            Path::new("adb"),
+            &["-s", serial, "shell", script],
+            TEXT_LIMIT,
+        )?;
+        Ok((
+            String::from_utf8(data).map_err(|_| "设备返回了无效文本")?,
+            first,
+        ))
+    }
+
+    fn timed_run(
+        &self,
+        program: &Path,
+        args: &[&str],
+        limit: usize,
+    ) -> Result<(Vec<u8>, Duration), String> {
+        let start = Instant::now();
         self.check()?;
         let mut command = Command::new(program);
         command
@@ -76,7 +98,13 @@ impl<'a> Task<'a> {
 
         // 两条管道必须同时排空，否则大资源或持续输出的 adb pull 会阻塞子进程。
         thread::scope(|scope| {
-            let out = scope.spawn(move || read_limited(stdout, limit));
+            let out = scope.spawn(move || {
+                let mut pipe = BufReader::new(stdout);
+                pipe.fill_buf()
+                    .map_err(|e| format!("读取命令输出失败：{e}"))?;
+                let first = start.elapsed();
+                read_limited(pipe, limit).map(|bytes| (bytes, first))
+            });
             let err = scope.spawn(move || read_limited(stderr, 256 * 1024));
             let status = loop {
                 match self.check().and_then(|_| {
@@ -97,7 +125,7 @@ impl<'a> Task<'a> {
                     }
                 }
             };
-            let output = out.join().map_err(|_| "读取输出线程异常")??;
+            let (output, first) = out.join().map_err(|_| "读取输出线程异常")??;
             let errors = err.join().map_err(|_| "读取错误信息线程异常")??;
             if !status.success() {
                 let message = if errors.is_empty() { &output } else { &errors };
@@ -108,7 +136,7 @@ impl<'a> Task<'a> {
                     .collect();
                 return Err(format!("{name} 执行失败（{status}）{detail}"));
             }
-            Ok(output)
+            Ok((output, first))
         })
     }
 }

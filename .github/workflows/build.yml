@@ -68,6 +68,7 @@ jobs:
           New-Item -ItemType Directory -Path artifact
           Copy-Item src-tauri\target\release\apk-extract-gui.exe artifact\
           Copy-Item README.md artifact\
+          Copy-Item LICENSE-APACHE-2.0.txt artifact\
           Compress-Archive -Path artifact\* -DestinationPath apk-extract-gui-windows-portable-x86_64.zip
 
       - name: Package Linux portable artifact
@@ -75,7 +76,7 @@ jobs:
         run: |
           mkdir -p artifact
           cp src-tauri/target/release/apk-extract-gui artifact/
-          cp README.md artifact/
+          cp README.md LICENSE-APACHE-2.0.txt artifact/
           chmod +x artifact/apk-extract-gui
           tar -czf apk-extract-gui-linux-portable-x86_64.tar.gz -C artifact .
 

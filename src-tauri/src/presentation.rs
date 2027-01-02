@@ -1,175 +1,31 @@
-use crate::{command::Task, device::InstalledApp};
+use asc_arsc::{EntryValue, ResTable, TYPE_STRING};
+use asc_axml::{Attribute, Element};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::{
-    env,
-    fs::{self, File},
-    io::{Read, Seek, Write},
-    path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    collections::HashSet,
+    io::{Read, Seek},
+    path::Path,
 };
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+use zip::ZipArchive;
 
 const MAX_ICON: u64 = 1024 * 1024;
-const MAX_RESOURCES: u64 = 64 * 1024 * 1024;
-static TEMP_INDEX: AtomicU64 = AtomicU64::new(0);
+const MAX_TABLE: u64 = 64 * 1024 * 1024;
+const MAX_MANIFEST: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Presentation {
-    pub label: Option<String>,
     pub icon_data_url: Option<String>,
+    pub background: Option<String>,
 }
 
-pub fn aapt_path() -> Option<PathBuf> {
-    let bin = if cfg!(windows) { "aapt.exe" } else { "aapt" };
-    let mut sdks: Vec<PathBuf> = ["ANDROID_HOME", "ANDROID_SDK_ROOT"]
-        .iter()
-        .filter_map(env::var_os)
-        .map(PathBuf::from)
-        .collect();
-    if let Some(path) = env::var_os("PATH") {
-        for dir in env::split_paths(&path).filter(|dir| dir.is_absolute()) {
-            if dir.join(bin).is_file() {
-                return Some(dir.join(bin));
-            }
-            if dir.ends_with("platform-tools") {
-                if let Some(sdk) = dir.parent() {
-                    sdks.push(sdk.to_owned());
-                }
-            }
-        }
-    }
-    if let Some(home) = env::var_os("HOME") {
-        sdks.push(PathBuf::from(&home).join("Android/Sdk"));
-        sdks.push(PathBuf::from(home).join("Library/Android/sdk"));
-    }
-    if let Some(dir) = env::var_os("LOCALAPPDATA") {
-        sdks.push(PathBuf::from(dir).join("Android/Sdk"));
-    }
-    for sdk in sdks.into_iter().filter(|p| p.is_absolute()) {
-        let versions = sdk.join("build-tools");
-        if !versions.is_dir() {
-            continue;
-        }
-        let entries = match fs::read_dir(&versions) {
-            Ok(entries) => entries,
-            Err(e) => {
-                eprintln!("无法枚举 SDK 工具目录：{e}");
-                continue;
-            }
-        };
-        let mut tools = Vec::new();
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    eprintln!("无法读取 SDK 工具版本：{e}");
-                    continue;
-                }
-            };
-            let version = entry
-                .file_name()
-                .to_string_lossy()
-                .split('.')
-                .map(str::parse::<u32>)
-                .collect::<Result<Vec<_>, _>>();
-            let path = entry.path().join(bin);
-            if let Ok(version) = version {
-                if path.is_file() {
-                    tools.push((version, path));
-                }
-            }
-        }
-        if let Some((_, path)) = tools.into_iter().max() {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[derive(Debug, Clone)]
-pub struct AaptInfo {
-    pub package_name: String,
-    pub label: Option<String>,
-    pub version_code: Option<String>,
-    pub version_name: Option<String>,
-    pub min_sdk_version: Option<String>,
-    pub target_sdk_version: Option<String>,
-    icon_resource: Option<String>,
-}
-
-pub fn aapt_info(task: &Task<'_>, tool: &Path, path: &Path) -> Result<AaptInfo, String> {
-    let text = task.text(
-        tool,
-        &["dump", "badging", path.to_str().ok_or("APK 路径编码无效")?],
-    )?;
-    parse_aapt_badging(&text)
-}
-
-fn parse_aapt_badging(output: &str) -> Result<AaptInfo, String> {
-    let package_line = line_starting_with(output, "package:");
-    let package_name = quoted_value(package_line, "name").ok_or("aapt 输出缺少包名")?;
-
-    let label = quoted_value(
-        line_starting_with(output, "application-label:"),
-        "application-label",
-    )
-    .or_else(|| quoted_value(line_starting_with(output, "application:"), "label"));
-
-    Ok(AaptInfo {
-        package_name,
-        label,
-        version_code: quoted_value(package_line, "versionCode"),
-        version_name: quoted_value(package_line, "versionName"),
-        min_sdk_version: quoted_value(line_starting_with(output, "sdkVersion:"), "sdkVersion"),
-        target_sdk_version: quoted_value(
-            line_starting_with(output, "targetSdkVersion:"),
-            "targetSdkVersion",
-        ),
-        icon_resource: parse_aapt_icon_resource(output),
-    })
-}
-
-fn parse_aapt_icon_resource(output: &str) -> Option<String> {
-    let mut candidates = Vec::new();
-    for line in output.lines() {
-        if let Some(rest) = line.strip_prefix("application-icon-") {
-            if let Some((density, value)) = rest.split_once(':') {
-                if let Ok(density) = density.parse::<i32>() {
-                    let resource = value.trim().trim_matches('\'').to_string();
-                    if image_mime(&resource).is_some() {
-                        candidates.push((density, resource));
-                    }
-                }
-            }
-        }
-    }
-
-    candidates.sort_by_key(|(density, _)| *density);
-    candidates
-        .pop()
-        .map(|(_, resource)| resource)
-        .or_else(|| quoted_value(line_starting_with(output, "application:"), "icon"))
-}
-
-fn quoted_value(line: &str, key: &str) -> Option<String> {
-    for separator in ["='", ":'"] {
-        let marker = format!("{}{}", key, separator);
-        if let Some(start) = line.find(&marker) {
-            let value_start = start + marker.len();
-            let rest = &line[value_start..];
-            let value_end = rest.find('\'')?;
-            return Some(rest[..value_end].to_string());
-        }
-    }
-    None
-}
-
-fn line_starting_with<'a>(text: &'a str, prefix: &str) -> &'a str {
-    text.lines()
-        .find(|line| line.starts_with(prefix))
-        .unwrap_or("")
+#[derive(Default)]
+pub struct Icons {
+    roots: Vec<u32>,
+    foreground: Option<u32>,
+    background: Option<String>,
+    missing_files: Vec<String>,
 }
 
 fn image_mime(path: &str) -> Option<&'static str> {
@@ -182,38 +38,6 @@ fn image_mime(path: &str) -> Option<&'static str> {
         "svg" => Some("image/svg+xml"),
         _ => None,
     }
-}
-
-fn looks_like_launcher_icon(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.contains("ic_launcher") || lower.contains("launcher") || lower.contains("icon")
-}
-
-fn icon_candidate_score(name: &str) -> (i32, i32) {
-    let lower = name.to_lowercase();
-    let token_score = if lower.contains("ic_launcher") {
-        3
-    } else if lower.contains("launcher") {
-        2
-    } else if lower.contains("icon") {
-        1
-    } else {
-        0
-    };
-
-    let density_score = [
-        ("xxxhdpi", 6),
-        ("xxhdpi", 5),
-        ("xhdpi", 4),
-        ("hdpi", 3),
-        ("mdpi", 2),
-        ("nodpi", 1),
-    ]
-    .iter()
-    .find_map(|(density, score)| lower.contains(density).then_some(*score))
-    .unwrap_or(0);
-
-    (token_score, density_score)
 }
 
 fn resource<R: Read + Seek>(
@@ -238,105 +62,293 @@ fn resource<R: Read + Seek>(
     Ok(data)
 }
 
-fn read_label<R: Read + Seek>(
-    archive: &mut ZipArchive<R>,
-    task: &Task<'_>,
-    tool: &Path,
-    root: &Path,
-) -> Result<AaptInfo, String> {
-    fs::create_dir_all(root).map_err(|e| format!("创建分析目录失败：{e}"))?;
-    let index = TEMP_INDEX.fetch_add(1, Ordering::Relaxed);
-    let path = root.join(format!("analysis-{}-{index}.apk", std::process::id()));
-    let file = File::create_new(&path).map_err(|e| format!("创建资源文件失败：{e}"))?;
-    // aapt 只需要清单和资源表。分析文件不含程序代码，读取后立即释放。
-    let result = (|| {
-        let mut zip = ZipWriter::new(file);
-        for (name, limit) in [
-            ("AndroidManifest.xml", 8 * MAX_ICON),
-            ("resources.arsc", MAX_RESOURCES),
-        ] {
-            if name == "resources.arsc" && archive.index_for_name(name).is_none() {
-                continue;
-            }
-            let bytes = resource(archive, name, limit)?;
-            zip.start_file(
-                name,
-                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-            )
-            .map_err(|e| e.to_string())?;
-            zip.write_all(&bytes).map_err(|e| e.to_string())?;
-        }
-        drop(zip.finish().map_err(|e| e.to_string())?);
-        aapt_info(task, tool, &path)
-    })();
-    fs::remove_file(&path).map_err(|e| format!("释放分析文件失败：{e}"))?;
-    result
+fn bitmap<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<String, String> {
+    let mime = image_mime(path).ok_or("不支持的图标类型")?;
+    let bytes = resource(zip, path, MAX_ICON)?;
+    Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
 }
 
-pub fn inspect<R: Read + Seek>(
-    reader: R,
-    app: &InstalledApp,
-    task: &Task<'_>,
-    tool: Option<&Path>,
-    root: &Path,
-) -> Result<(Presentation, Option<String>), String> {
-    let mut archive = ZipArchive::new(reader).map_err(|e| format!("打开 APK 失败：{e}"))?;
-    let (info, mut warning) = match tool
-        .map(|tool| read_label(&mut archive, task, tool, root))
-        .transpose()
+fn standard_icon<R: Read + Seek>(zip: &ZipArchive<R>) -> Option<String> {
+    // 仅以明确的启动图标名快速匹配，排除通知、广告、图层和普通按钮图标。
+    zip.file_names_raw()
+        .filter_map(|raw| std::str::from_utf8(raw).ok())
+        .filter_map(|path| {
+            let dir = path.strip_prefix("res/")?.split_once('/')?.0;
+            if !matches!(dir.split('-').next(), Some("mipmap" | "drawable"))
+                || image_mime(path).is_none()
+            {
+                return None;
+            }
+            let stem = Path::new(path).file_stem()?.to_str()?;
+            let priority = match stem {
+                "ic_launcher" | "app_icon" | "ic_launcher_android" => 3,
+                "ic_launcher_round" | "app_icon_round" | "ic_app_launcher" => 2,
+                "icon" | "launcher" | "ic_app_icon" if dir.starts_with("mipmap") => 1,
+                _ => return None,
+            };
+            let dpi = ["ldpi", "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"]
+                .iter()
+                .position(|density| dir.split('-').any(|token| token == *density));
+            Some(((priority, dir.starts_with("mipmap"), dpi), path))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, name)| name.to_owned())
+}
+
+fn parse_xml<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Element, String> {
+    let bytes = resource(archive, name, limit)?;
+    asc_axml::parse_tree(&bytes, None).map_err(|e| format!("解析 {name} 失败：{e}"))
+}
+
+fn icon_ids(manifest: &Element, package: &str) -> Result<Vec<u32>, String> {
+    if manifest.name != "manifest"
+        || manifest.plain("package").map(|attr| attr.value.as_str()) != Some(package)
     {
-        Ok(info) => (info, None),
-        Err(e) => {
-            task.check()?;
-            (None, Some(format!("名称读取失败：{e}")))
-        }
-    };
-    if info
-        .as_ref()
-        .is_some_and(|i| i.package_name != app.package_name)
-    {
-        return Err("APK 包名已变化，请重新扫描。".into());
+        return Err("基础 APK 的包名与扫描结果不符，请重新扫描。".into());
     }
-    let named = info
-        .as_ref()
-        .and_then(|i| i.icon_resource.as_deref())
-        .filter(|name| image_mime(name).is_some() && archive.index_for_name(name).is_some());
-    let candidate = named.map(str::to_owned).or_else(|| {
-        archive
-            .file_names_raw()
-            .filter_map(|s| std::str::from_utf8(s).ok())
-            .filter(|name| {
-                name.starts_with("res/")
-                    && image_mime(name).is_some()
-                    && looks_like_launcher_icon(name)
+    let app = manifest
+        .children_named("application")
+        .next()
+        .ok_or("基础 APK 缺少 application 节点")?;
+    let launchers = app.children.iter().filter(|child| {
+        matches!(child.name.as_str(), "activity" | "activity-alias")
+            && child.children_named("intent-filter").any(|filter| {
+                filter.children_named("category").any(|category| {
+                    category
+                        .android("name")
+                        .is_some_and(|a| a.value == "android.intent.category.LAUNCHER")
+                })
             })
-            .max_by_key(|name| icon_candidate_score(name))
-            .map(str::to_owned)
     });
-    let mut icon_data_url = None;
-    if let Some(name) = candidate {
-        let mime = image_mime(&name).ok_or("不支持的图标类型")?;
-        match resource(&mut archive, &name, MAX_ICON) {
-            Ok(bytes) => {
-                icon_data_url = Some(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
-            }
-            Err(e) => {
-                task.check()?;
-                warning = Some(match warning {
-                    Some(note) => format!("{note}，{e}"),
-                    None => e,
-                });
+    let mut ids = Vec::new();
+    for node in launchers.chain(std::iter::once(app)) {
+        for name in ["icon", "roundIcon"] {
+            if let Some(id) = node.android(name).and_then(Attribute::reference) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
     }
-    let label = info
-        .and_then(|i| i.label)
-        .filter(|label| !label.trim().is_empty());
-    Ok((
-        Presentation {
-            label,
-            icon_data_url,
-        },
-        warning,
-    ))
+    Ok(ids)
+}
+
+// 跟随资源别名，保留同一 ID 的各密度版本。分包中的资源 ID 沿用基础包的清单。
+fn resource_files(table: &ResTable, id: u32) -> Result<Vec<String>, String> {
+    let mut stack = vec![id];
+    let mut visited = HashSet::new();
+    let mut candidates = Vec::new();
+    while let Some(next) = stack.pop() {
+        if !visited.insert(next) {
+            continue;
+        }
+        if visited.len() > 64 {
+            return Err("图标资源引用超出限制".into());
+        }
+        for item in table.values(next) {
+            if let EntryValue::Simple(value) = item.value {
+                if value.is_reference() {
+                    stack.push(value.data);
+                } else if value.kind == TYPE_STRING {
+                    if let Some(path) = table.string(value.data) {
+                        let bitmap = image_mime(&path).is_some();
+                        if bitmap || path.ends_with(".xml") {
+                            candidates.push((bitmap, item.config.density, path.into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    Ok(candidates.into_iter().map(|(_, _, path)| path).collect())
+}
+
+fn color(attr: &Attribute, table: &ResTable) -> Option<String> {
+    let (kind, data) = if let Some(id) = attr.reference() {
+        let entry = table.resolve_default(id).ok()?;
+        let EntryValue::Simple(v) = entry.value else {
+            return None;
+        };
+        (v.kind, v.data)
+    } else {
+        (attr.kind, attr.data)
+    };
+    if !(asc_axml::TYPE_INT_COLOR_ARGB8..=asc_axml::TYPE_INT_COLOR_RGB4).contains(&kind) {
+        return None;
+    }
+    Some(format!("#{:08x}", data.rotate_left(8)))
+}
+
+fn number(node: &Element, name: &str) -> Option<f32> {
+    let attr = node.android(name)?;
+    let value = match attr.kind {
+        asc_axml::TYPE_FLOAT => f32::from_bits(attr.data),
+        _ => attr.as_int()? as f32,
+    };
+    value.is_finite().then_some(value)
+}
+
+fn vector(node: &Element, table: &ResTable) -> Option<String> {
+    let width = number(node, "viewportWidth")?;
+    let height = number(node, "viewportHeight")?;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let mut svg =
+        format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}">"#);
+    let mut drawn = false;
+    for path in &node.children {
+        if path.name != "path" {
+            return None;
+        }
+        let d = &path.android("pathData")?.value;
+        // 只输出路径语法中的字符，XML 中的其他内容不进入 WebView。
+        if d.is_empty()
+            || !d
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b" \t\r\n.,+-eEMmLlHhVvCcSsQqTtAaZz".contains(&b))
+        {
+            return None;
+        }
+        let fill = color(path.android("fillColor")?, table)?;
+        let opacity = number(path, "fillAlpha").unwrap_or(1.0).clamp(0.0, 1.0);
+        svg.push_str(&format!(
+            r#"<path fill="{fill}" fill-opacity="{opacity}" d="{d}"/>"#
+        ));
+        if svg.len() as u64 > MAX_ICON {
+            return None;
+        }
+        drawn = true;
+    }
+    svg.push_str("</svg>");
+    drawn.then(|| format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg)))
+}
+
+fn drawable<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    table: &ResTable,
+    id: u32,
+    depth: usize,
+) -> Result<Option<String>, String> {
+    if depth > 6 {
+        return Err("图标图层引用过深".into());
+    }
+    for name in resource_files(table, id)? {
+        if zip.index_for_name(&name).is_none() {
+            continue;
+        }
+        if image_mime(&name).is_some() {
+            return bitmap(zip, &name).map(Some);
+        }
+        let node = parse_xml(zip, &name, MAX_ICON)?;
+        if node.name == "vector" {
+            return Ok(vector(&node, table));
+        }
+        if matches!(node.name.as_str(), "bitmap" | "inset") {
+            if let Some(reference) = node
+                .android("src")
+                .or_else(|| node.android("drawable"))
+                .and_then(Attribute::reference)
+            {
+                return drawable(zip, table, reference, depth + 1);
+            }
+        }
+    }
+    Ok(None)
+}
+
+impl Icons {
+    pub fn inspect<R: Read + Seek>(
+        &mut self,
+        reader: R,
+        package: &str,
+        base: bool,
+    ) -> Result<Option<Presentation>, String> {
+        let mut zip = ZipArchive::new(reader).map_err(|e| format!("打开 APK 失败：{e}"))?;
+        if let Some(name) = standard_icon(&zip) {
+            return Ok(Some(Presentation {
+                icon_data_url: Some(bitmap(&mut zip, &name)?),
+                background: None,
+            }));
+        }
+        if base {
+            let manifest = parse_xml(&mut zip, "AndroidManifest.xml", MAX_MANIFEST)?;
+            self.roots = icon_ids(&manifest, package)?;
+        }
+        for path in &self.missing_files {
+            if zip.index_for_name(path).is_some() {
+                return Ok(Some(Presentation {
+                    icon_data_url: Some(bitmap(&mut zip, path)?),
+                    background: None,
+                }));
+            }
+        }
+        if self.roots.is_empty() || zip.index_for_name("resources.arsc").is_none() {
+            return Ok(None);
+        }
+        let table = ResTable::parse(resource(&mut zip, "resources.arsc", MAX_TABLE)?)
+            .map_err(|e| format!("解析图标资源表失败：{e}"))?;
+        if let Some(id) = self.foreground {
+            if let Some(image) = drawable(&mut zip, &table, id, 0)? {
+                return Ok(Some(Presentation {
+                    icon_data_url: Some(image),
+                    background: self.background.take(),
+                }));
+            }
+        }
+        for &id in &self.roots {
+            for path in resource_files(&table, id)? {
+                if zip.index_for_name(&path).is_none() {
+                    if image_mime(&path).is_some() {
+                        self.missing_files.push(path);
+                    }
+                    continue;
+                }
+                if image_mime(&path).is_some() {
+                    return Ok(Some(Presentation {
+                        icon_data_url: Some(bitmap(&mut zip, &path)?),
+                        background: None,
+                    }));
+                }
+                let node = parse_xml(&mut zip, &path, MAX_ICON)?;
+                let image = match node.name.as_str() {
+                    "vector" => vector(&node, &table),
+                    "adaptive-icon" => {
+                        let layer = |name| {
+                            node.children_named(name)
+                                .next()
+                                .and_then(|n| n.android("drawable"))
+                        };
+                        let Some(fg) = layer("foreground").and_then(Attribute::reference) else {
+                            continue;
+                        };
+                        self.foreground = Some(fg);
+                        if let Some(bg) = layer("background") {
+                            self.background = color(bg, &table);
+                            if self.background.is_none() {
+                                if let Some(id) = bg.reference() {
+                                    self.background = drawable(&mut zip, &table, id, 0)?;
+                                }
+                            }
+                        }
+                        drawable(&mut zip, &table, fg, 0)?
+                    }
+                    "inset" | "bitmap" => drawable(&mut zip, &table, id, 0)?,
+                    _ => None,
+                };
+                if image.is_some() {
+                    return Ok(Some(Presentation {
+                        icon_data_url: image,
+                        background: self.background.take(),
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
 }

@@ -15,7 +15,7 @@ use std::{
 const DAY: u64 = 86400;
 const MAX_AGE: u64 = 30 * DAY;
 const MAX_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_RECORD: u64 = 2 * 1024 * 1024;
+const MAX_RECORD: u64 = 3 * 1024 * 1024;
 static WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -25,7 +25,7 @@ pub struct Key {
     package: String,
     path: String,
     version: Option<String>,
-    tool: Option<PathBuf>,
+    icon_revision: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,14 +43,14 @@ fn now() -> io::Result<u64> {
 }
 
 impl Key {
-    pub fn new(catalog: &Catalog, app: &InstalledApp, tool: Option<&Path>) -> Self {
+    pub fn new(catalog: &Catalog, app: &InstalledApp) -> Self {
         Self {
             serial: catalog.serial.clone(),
             user: catalog.user_id,
             package: app.package_name.clone(),
             path: app.base_apk_path.clone(),
             version: app.version_code.clone(),
-            tool: tool.map(Path::to_owned),
+            icon_revision: Some(2),
         }
     }
 
@@ -80,11 +80,25 @@ impl Key {
         {
             return Ok(None);
         }
+        let image = |url: &str| {
+            url.starts_with("data:image/")
+                && url.contains(";base64,")
+                && url
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b":/+,;=-".contains(&b))
+        };
+        let background_valid = record.data.background.as_deref().is_none_or(|value| {
+            image(value)
+                || (value.len() == 9
+                    && value.starts_with('#')
+                    && value[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+        });
         if record
             .data
             .icon_data_url
-            .as_ref()
-            .is_some_and(|url| !url.starts_with("data:image/") || !url.contains(";base64,"))
+            .as_deref()
+            .is_some_and(|url| !image(url))
+            || !background_valid
         {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "无效的图标缓存"));
         }

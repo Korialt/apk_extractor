@@ -1,8 +1,8 @@
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { deviceStatus, errorText, formatSize, matchesQuery, nextApp } from "./scan";
-import type { AppEntry, BundleFormat, CacheBatch, Catalog, Details, Device, ExportResult } from "./types";
+import { compressionSummary, deviceStatus, errorText, formatSize, matchesQuery, nextApp } from "./scan";
+import type { AppEntry, CacheBatch, Catalog, Details, Device, ExportOptions, ExportProgress, ExportResult, Preview } from "./types";
 
 interface Scan {
   id: number;
@@ -28,7 +28,10 @@ export function useScanner() {
   const [deviceInfo, setDeviceInfo] = useState("");
   const [userId, setUserId] = useState("");
   const [selected, setSelected] = useState<string | null>(null);
-  const [paths, setPaths] = useState<string[]>([]);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [packing, setPacking] = useState<ExportProgress | null>(null);
+  const paths = preview?.paths ?? [];
+  const firstFrame = useRef<Scan | null>(null);
   const [exported, setExported] = useState<ExportResult | null>(null);
   const [exporting, setExporting] = useState(false);
   const [previewing, setPreviewing] = useState(false);
@@ -53,6 +56,15 @@ export function useScanner() {
     const line = `${new Date().toLocaleTimeString()}  ${message}`;
     setLogs(lines => [...lines.slice(-179), line]);
   }, []);
+
+  useEffect(() => {
+    const scan = firstFrame.current;
+    if (!scan || !apps.length) return;
+    firstFrame.current = null;
+    requestAnimationFrame(() => {
+      if (scan === current.current) log(`列表已可操作，耗时 ${Math.round(performance.now() - scan.started)} 毫秒。`);
+    });
+  }, [apps, log]);
 
   function updateQuery(value: string) {
     search.current = value.trim().toLowerCase();
@@ -80,7 +92,7 @@ export function useScanner() {
     try {
       const size = await invoke<number>("cache_size", { clear });
       setCacheSize(size);
-      if (clear) log("已清除名称和图标缓存。");
+      if (clear) log("已清除图标缓存。");
     } catch (error) {
       log(errorText(error));
     }
@@ -91,7 +103,7 @@ export function useScanner() {
   async function clearCache() {
     setCleaning(true);
     try {
-      if (await confirm("清除所有设备的应用名称和图标缓存？", { title: "清除缓存", kind: "warning" })) {
+      if (await confirm("清除所有设备的应用图标缓存？", { title: "清除缓存", kind: "warning" })) {
         await refreshCache(true);
       }
     } catch (error) {
@@ -107,7 +119,6 @@ export function useScanner() {
     const updates = new Map<string, AppEntry>();
     const reading = new Set<string>();
     const valid = () => scan === current.current && !scan.stopped;
-    let transferred = 0;
     let loaded = 0;
     let errors = 0;
     let timer: number | undefined;
@@ -145,13 +156,13 @@ export function useScanner() {
             pending.set(packageName, entry);
             continue;
           }
-          transferred += info.transferred;
           setBytes(total => total + info.transferred);
+          if (info.notice) log(`${packageName} · ${info.notice}`);
           if (info.warning) {
             errors++;
             log(`${packageName} · ${info.warning}`);
           }
-          queue({ ...entry, label: info.label, iconDataUrl: info.iconDataUrl, state: info.warning ? "failed" : "ready" });
+          queue({ ...entry, background: info.background, iconDataUrl: info.iconDataUrl, state: info.warning ? "failed" : "ready" });
         } catch (error) {
           if (!valid()) return;
           errors++;
@@ -189,14 +200,16 @@ export function useScanner() {
         flush();
       }
       await Promise.all([worker(), worker()]);
+      const received = await invoke<number>("scan_read_bytes", { scanId: scan.id });
+      if (scan === current.current) setBytes(received);
       if (valid()) {
         const duration = ((performance.now() - scan.started) / 1000).toFixed(2);
-        log(`${retry ? "重试" : "扫描"}完成，耗时 ${duration} 秒，命中 ${loaded} 项，读取 ${formatSize(transferred)}，失败 ${errors} 项。`);
+        log(`${retry ? "重试" : "扫描"}完成，耗时 ${duration} 秒，命中 ${loaded} 项，累计读取 ${formatSize(received)}，失败 ${errors} 项。`);
       }
     } catch (error) {
       if (valid()) {
         log(errorText(error));
-        setStatus("应用信息读取失败，已保留列表");
+        setStatus("图标读取失败，已保留列表");
       }
     } finally {
       flush();
@@ -216,13 +229,20 @@ export function useScanner() {
         scanId: scan.id, serial, userId: userId.trim() === "" ? null : Number(userId),
       });
       if (scan !== current.current || scan.stopped) return;
-      const rows = result.apps.map<AppEntry>(app => ({ ...app, label: null, iconDataUrl: null, state: "pending" }));
+      const rows = result.apps.map<AppEntry>(app => ({ ...app, background: null, iconDataUrl: null, state: "pending" }));
       const elapsed = Math.round(performance.now() - scan.started);
       setDeviceInfo(`${serial} · 用户 ${result.userId}`);
+      firstFrame.current = rows.length ? scan : null;
       setApps(rows);
       setStatus(rows.length ? `已找到 ${rows.length} 个应用` : "此用户没有第三方应用");
       log(`用户 ${result.userId} · 获取 ${rows.length} 个应用耗时 ${elapsed} 毫秒。`);
-      if (!result.hasAapt) log("未找到 aapt，应用名称将显示为包名。");
+      const { userMs, packagesMs, retryMs, parseMs } = result.timing;
+      log([
+        userMs !== null && `用户查询与连接 ${userMs} ms`,
+        `列表查询 ${packagesMs} ms`,
+        retryMs !== null && `兼容重试 ${retryMs} ms`,
+        `解析排序 ${parseMs} ms`,
+      ].filter(Boolean).join(" · "));
       if (!result.hasVersions) log("设备不支持查询版本号，缓存有效期为一天。");
       await readDetails(scan, rows, false);
     } catch (error) {
@@ -244,13 +264,14 @@ export function useScanner() {
     setStatus("检测设备");
     setApps([]);
     setSelected(null);
-    setPaths([]);
+    setPreview(null);
     setExported(null);
     setDeviceInfo("");
     setLogs([]);
     setBytes(0);
     setHits(0);
     setDevices([]);
+    firstFrame.current = null;
     current.current = null;
     stopRequested.current = false;
     const started = performance.now();
@@ -265,6 +286,7 @@ export function useScanner() {
       }
       const found = await invoke<Device[]>("list_devices", { scanId: id });
       if (scan.stopped) { setStage("idle"); return; }
+      log(`ADB 启动及设备检测耗时 ${Math.round(performance.now() - started)} 毫秒。`);
       setDevices(found);
       const online = found.filter(d => d.status === "device");
       found.filter(d => d.status !== "device").forEach(d => log(`${d.serial} · ${deviceStatus(d)}`));
@@ -328,14 +350,14 @@ export function useScanner() {
     scan.selected = packageName;
     setSelected(packageName);
     setPreviewing(true);
-    setPaths([]);
+    setPreview(null);
     setExported(null);
     setStatus("正在查询 APK 路径");
     try {
-      const result = await invoke<string[]>("preview_paths", { scanId: scan.id, packageName });
+      const result = await invoke<Preview>("preview_paths", { scanId: scan.id, packageName });
       if (scan === current.current && scan.selected === packageName) {
-        setPaths(result);
-        setStatus(`找到 ${result.length} 个 APK 文件`);
+        setPreview(result);
+        setStatus(`找到 ${result.paths.length} 个 APK 文件 · ${formatSize(result.originalBytes)}`);
       }
     } catch (error) {
       log(errorText(error));
@@ -345,26 +367,35 @@ export function useScanner() {
     }
   }, [log]);
 
-  async function exportSelected(outputDir: string, bundleFormat: BundleFormat) {
+  async function exportSelected(options: ExportOptions) {
     const scan = current.current;
     if (!scan || !selected || !paths.length || exporting) return;
     scan.pause = new Promise<void>(resolve => { scan.resume = resolve; });
     setExporting(true);
     setExported(null);
     setStatus("正在导出应用");
-    const progress = new Channel<string>();
-    progress.onmessage = message => {
+    const progress = new Channel<ExportProgress>();
+    let previous = "";
+    progress.onmessage = info => {
       if (scan === current.current && scan.pause) {
-        log(message);
-        setStatus(message);
+        setPacking(info);
+        if (previous !== info.message) {
+          previous = info.message;
+          log(info.message);
+          setStatus(info.message);
+        }
       }
     };
     try {
       const result = await invoke<ExportResult>("start_export", {
-        scanId: scan.id, packageName: selected, outputDir, bundleFormat, progress,
+        scanId: scan.id, packageName: selected, options, progress,
       });
       setExported(result);
-      setPaths(result.remotePaths);
+      if (preview && preview.paths.join("\n") !== result.remotePaths.join("\n")) {
+        setPreview(null);
+        log("设备分包列表已改变，请重新选择后再次导出。");
+      }
+      log(`原始 ${formatSize(result.originalBytes)} · 导出 ${formatSize(result.outputBytes)} · ${compressionSummary(result.originalBytes, result.outputBytes)}`);
       if (result.note) log(result.note);
       log(`导出完成：${result.outputFile}`);
       setStatus("导出完成");
@@ -375,13 +406,14 @@ export function useScanner() {
       scan.pause = null;
       scan.resume?.();
       scan.resume = undefined;
+      setPacking(null);
       setExporting(false);
     }
   }
 
   return {
     stage, status, deviceInfo, userId, setUserId, devices, start, chooseDevice, stop, retry,
-    query, updateQuery, apps, selectedApp, filtered, list, select, paths, previewing, exporting,
+    query, updateQuery, apps, selectedApp, filtered, list, select, paths, preview, previewing, exporting, packing,
     exported, exportSelected, logs, log, bytes, hits, completed, failed, icons, activeNames,
     cacheSize, cleaning, clearCache, stopped: current.current?.stopped ?? false,
   };

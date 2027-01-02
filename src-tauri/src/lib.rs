@@ -6,16 +6,17 @@ mod presentation;
 mod remote;
 #[cfg(test)]
 mod tests;
+mod xapk;
 
 use command::Task;
 use device::{Catalog, Device};
-use export::{BundleFormat, ExportResult};
+use export::{ExportOptions, ExportResult, Preview, Progress};
 use presentation::Presentation;
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
 };
@@ -35,7 +36,8 @@ struct Scan {
     readers: AtomicUsize,
     devices: OnceLock<Vec<Device>>,
     catalog: OnceLock<Catalog>,
-    tool: OnceLock<Option<PathBuf>>,
+    transport: remote::Transport,
+    received: AtomicU64,
 }
 
 impl Scans {
@@ -53,10 +55,6 @@ impl Scans {
 impl Scan {
     fn catalog(&self) -> Result<&Catalog, String> {
         self.catalog.get().ok_or_else(|| "请先扫描应用。".into())
-    }
-
-    fn tool(&self) -> Option<&Path> {
-        self.tool.get_or_init(presentation::aapt_path).as_deref()
     }
 }
 
@@ -117,7 +115,7 @@ async fn list_devices(state: State<'_, Scans>, scan_id: u32) -> Result<Vec<Devic
 struct ListResult {
     #[serde(flatten)]
     catalog: Catalog,
-    has_aapt: bool,
+    timing: device::ListTiming,
 }
 
 #[tauri::command]
@@ -137,15 +135,12 @@ async fn scan_apps(
             return Err("请选择在线且已授权的设备。".into());
         }
         let task = Task::new(25).cancellable(&scan.stopped, None);
-        let catalog = Catalog::scan(&task, serial, user_id)?;
+        let (catalog, timing) = Catalog::scan(&task, serial, user_id)?;
         task.check()?;
         scan.catalog
             .set(catalog.clone())
             .map_err(|_| "重复扫描设备")?;
-        Ok(ListResult {
-            catalog,
-            has_aapt: scan.tool().is_some(),
-        })
+        Ok(ListResult { catalog, timing })
     })
     .await
 }
@@ -185,7 +180,7 @@ async fn cached_apps(
         for entry in catalog.apps.iter().skip(offset).take(24) {
             task.check()?;
             batch.count += 1;
-            let key = cache::Key::new(catalog, entry, scan.tool());
+            let key = cache::Key::new(catalog, entry);
             match key.read(&root) {
                 Ok(Some(presentation)) => batch.hits.push(CachedApp {
                     package_name: entry.package_name.clone(),
@@ -209,29 +204,61 @@ struct Details {
     presentation: Presentation,
     warning: Option<String>,
     transferred: u64,
+    notice: Option<String>,
 }
 
-fn read_details(scan: &Scan, root: &Path, package: &str) -> Result<Details, String> {
+fn read_details(
+    scan: &Scan,
+    root: &Path,
+    package: &str,
+    transfer: &mut remote::Transfer,
+) -> Result<Details, String> {
     let catalog = scan.catalog()?;
     let entry = catalog.app(package)?;
     let task = Task::new(45).cancellable(&scan.stopped, Some(&scan.exporting));
-    let size = remote::file_size(&task, &catalog.serial, &entry.base_apk_path)?;
-    let mut reader = remote::ApkReader::new(size, |offset, length| {
-        remote::read_page(&task, &catalog.serial, &entry.base_apk_path, offset, length)
-    });
-    let result = presentation::inspect(&mut reader, entry, &task, scan.tool(), root);
-    task.check()?;
-    let (presentation, mut warning) = result?;
-    if warning.is_none() {
-        let key = cache::Key::new(catalog, entry, scan.tool());
-        if let Err(e) = key.write(root, &presentation) {
-            warning = Some(format!("缓存保存失败：{e}"));
+    let mut icons = presentation::Icons::default();
+    let mut inspect = |path: &str, base: bool| -> Result<Option<Presentation>, String> {
+        task.check()?;
+        let size = remote::file_size(&task, &catalog.serial, path)?;
+        let mut reader = remote::ApkReader::new(size, |offset, length| {
+            scan.transport
+                .read_page(&task, &catalog.serial, path, offset, length, transfer)
+        });
+        let result = icons.inspect(&mut reader, package, base);
+        task.check()?;
+        result
+    };
+    let mut image = inspect(&entry.base_apk_path, true)?;
+    if image.is_none() {
+        // 图标常在密度分包。没有命中基础包时才查询并按需读取分包。
+        let paths = catalog.paths(&task, package)?;
+        let mut splits: Vec<_> = paths[1..]
+            .iter()
+            .filter(|p| device::may_contain_icons(p))
+            .collect();
+        splits.sort_by_key(|p| !p.ends_with("dpi.apk"));
+        for split in splits {
+            image = inspect(split, false)?;
+            if image.is_some() {
+                break;
+            }
         }
     }
+    task.check()?;
+    let presentation = image.unwrap_or(Presentation {
+        icon_data_url: None,
+        background: None,
+    });
+    let key = cache::Key::new(catalog, entry);
+    let warning = key
+        .write(root, &presentation)
+        .err()
+        .map(|e| format!("缓存保存失败：{e}"));
     Ok(Details {
         presentation,
         warning,
-        transferred: reader.transferred,
+        transferred: transfer.bytes,
+        notice: transfer.notice.take(),
     })
 }
 
@@ -256,12 +283,21 @@ async fn inspect_app(
         if count >= 2 {
             return Err("正在读取其他应用，请稍后重试。".into());
         }
-        match read_details(&scan, &root, &package_name) {
+        let mut transfer = remote::Transfer::default();
+        let details = read_details(&scan, &root, &package_name, &mut transfer);
+        // 失败、重试和被导出打断的分段也计入本次扫描。
+        scan.received.fetch_add(transfer.bytes, Ordering::Relaxed);
+        match details {
             Err(reason) if reason == command::PAUSED => Ok(None),
             result => result.map(Some),
         }
     })
     .await
+}
+
+#[tauri::command]
+fn scan_read_bytes(state: State<'_, Scans>, scan_id: u32) -> Result<u64, String> {
+    Ok(state.get(scan_id)?.received.load(Ordering::Relaxed))
 }
 
 #[tauri::command]
@@ -277,9 +313,9 @@ async fn preview_paths(
     state: State<'_, Scans>,
     scan_id: u32,
     package_name: String,
-) -> Result<Vec<String>, String> {
+) -> Result<Preview, String> {
     let scan = state.get(scan_id)?;
-    blocking(move || scan.catalog()?.paths(&Task::new(15), &package_name)).await
+    blocking(move || export::preview(scan.catalog()?, &package_name)).await
 }
 
 #[tauri::command]
@@ -287,9 +323,8 @@ async fn start_export(
     state: State<'_, Scans>,
     scan_id: u32,
     package_name: String,
-    output_dir: String,
-    bundle_format: BundleFormat,
-    progress: Channel<String>,
+    options: ExportOptions,
+    progress: Channel<Progress>,
 ) -> Result<ExportResult, String> {
     let scan = state.get(scan_id)?;
     if scan.exporting.swap(true, Ordering::AcqRel) {
@@ -297,18 +332,11 @@ async fn start_export(
     }
     let worker = scan.clone();
     let result = blocking(move || {
-        export::export(
-            worker.catalog()?,
-            &package_name,
-            &output_dir,
-            bundle_format,
-            worker.tool(),
-            |line| {
-                progress
-                    .send(line)
-                    .map_err(|e| format!("无法发送导出进度：{e}"))
-            },
-        )
+        export::export(worker.catalog()?, &package_name, options, &|line| {
+            progress
+                .send(line)
+                .map_err(|e| format!("无法发送导出进度：{e}"))
+        })
     })
     .await;
     scan.exporting.store(false, Ordering::Release);
@@ -335,6 +363,7 @@ pub fn run() {
             scan_apps,
             cached_apps,
             inspect_app,
+            scan_read_bytes,
             cache_size,
             preview_paths,
             start_export
